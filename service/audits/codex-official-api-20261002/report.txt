@@ -1,0 +1,106 @@
+Codex 路径 / OpenAI 官方 API 兼容性实测 — 2026-10-02
+
+结论：主调用链路可用，但不是完整 OpenAI API。新发现 json_object 转换缺陷；token 上限等参数仍不能执行。
+
+对象与方法
+正式服务 http://127.0.0.1:18787，活动 profile codex-local.json，gpt-6.1-sol / high。
+Codex App Server 0.159.2，ws://127.0.0.1:18788。
+桥接器 PID 25580，运行文件 C:\Program Files\ClaudeCodeBridge\claude-bridge.exe。
+SHA256: 6C44C7A5B8E7AFC32E0097FB5CB1FB48FA7C9FFDB60D9C52534C5AE5933ABA95。
+使用本地鉴权 token，经真实 Codex 上游测试；无 mock，无切换 profile，无重启/部署/业务源码修改。
+88 个功能 HTTP 请求，另 1 个状态请求；不含初始检查、资源清理和清理后查询。
+已有核心脚本 37 项预期断言通过（包含状态及预期 400/404/501），流式工具 4 项通过。
+扩展 44 项、针对性复测 4 项。不能把“预期报错的断言通过”算成功能支持。
+仅测试当前部署和模型，不代表全部 OpenAI 端点、参数组合、SDK、负载或其它模型均已覆盖。
+
+可用（内容/事件已核对，不只看 HTTP 200）
+1. POST /v1/responses：文本、instructions、system/developer 角色、JSON 及 SSE。
+2. POST /v1/chat/completions：文本、JSON 及 SSE，最终 [DONE] 和 usage chunk。
+3. function 工具：Responses 与 Chat 的流式参数/结果往返；Responses 多轮多图工具结果。
+   Responses 流的 sequence_number 连续，function 参数增量、完成项及最终 response 一致。
+4. 图像：直接 base64 蓝色图识别正确；工具返回蓝/黄、红/绿两组图识别正确。
+   多图五请求保持 thread_id=01a0fb53-cbad-7af3-b2f7-80e77ec3030a；续接模式包含
+   native_tool_appended 和 native_user_turn。该结果证明此样本同线程，不等于所有场景无损。
+5. 文本文档：inline text 和 data:text/plain;base64 输入正确提取校验词。
+6. 结构化输出：Responses text.format=json_schema，Chat response_format=json_schema 均通过。
+7. reasoning.summary=detailed：实际返回 reasoning/summary_text，算术最终答案 423 正确。
+8. Responses GET、DELETE、input_items、previous_response_id 上下文续接。
+9. Conversations 创建/查询/更新 metadata/删除；items 追加/查询/删除，以及 after/limit/order 分页。
+10. GET /v1/models 和 /v1/models/gpt-6.1-sol 返回 200；这是桥接配置展示，不证明列表中其它模型可调用。
+11. Chat stop 本地截断正确；桥接扩展 max_output_chars=5 返回 12345、status=incomplete。
+    两者中断后 usage=null。字符上限不是 OpenAI token 预算。
+12. 不带无法保证的参数时，bridge_controls.mode=strict 基本文本调用通过。
+
+已确认的缺陷
+json_object 模式：
+- Responses：text.format={"type":"json_object"}，两次均 HTTP 502。
+- Chat：response_format={"type":"json_object"}，HTTP 502。
+- 上游报 invalid_json_schema：additionalProperties 必须提供且为 false。
+- 本地 src/codex.rs:464-469 将 json_object 转成 {"type":"object"} 并交给 outputSchema，
+  与上游拒绝原因一致。Chat 经 src/openai_inbound.rs:362 进入相同转换。
+- 这是当前适配路径缺陷，不应归为 token 鉴权或连通性故障。显式完整 json_schema 本次通过。
+- 本次仅测试并定位，未修复；最小复现请求与完整错误保存在 followup-results.json。
+
+HTTP 200，但有语义限制
+- max_output_tokens=1 / max_completion_tokens=1：两接口仍输出全部十个词，usage 输出为 14 tokens。
+  x-claude-bridge-warning 明确提示未执行上限。严格模式带预算返回 400。
+- temperature/top_p：兼容模式返回 200，但警告未执行客户端值；严格模式拒绝。
+- reasoning.effort=low：被当前 profile 的 high 覆盖，响应头和 response.reasoning 可见。
+- parallel_tool_calls=false：接受但警告只能逐个交付回调，无法约束上游规划；严格模式 400。
+- function strict=true：严格模式 400，没有原生 strict 工具 schema 执行保证。
+- service_tier=default：请求成功，但 response.service_tier=null，bridge_details 表明 Host 不报告实际层级；
+  因此只验证请求接受与内容返回，没有验证实际服务层级。
+- Responses/Conversations 是桥接本地资源，不是 OpenAI 云端资源。本次未重启验证磁盘恢复。
+
+明确不支持（实际请求）
+HTTP 400：
+- PDF/二进制 input_file、file_id 引用；Chat 音频输入/输出。
+- 托管 web_search、file_search、code_interpreter、MCP，以及 custom 自由文本工具。
+- background=true、truncation=auto、include=[reasoning.encrypted_content]。
+- text.verbosity、prompt_cache_retention、context_management。
+- Chat store=true、n=2、logprobs。
+HTTP 501：
+- POST /v1/responses/input_tokens（精确预计算计数）。
+- POST /v1/responses/compact（可导出的 OpenAI compaction 结果）。
+- GET /v1/files。
+HTTP 404 No route：
+- GET /v1/batches、POST /v1/embeddings、POST /v1/images/generations。
+- POST /v1/responses/{id}/cancel。
+HTTP 405：
+- GET /v1/chat/completions（已存储 Chat 列表）。
+这些结果只描述桥接器当前 Codex 路径，不表示原生 OpenAI API 缺少这些能力。
+
+错误边界
+缺失鉴权返回 401；错误模型和未知 previous_response_id 返回 404；非法输入结构返回 400。
+上述拒绝是预期错误处理，不计为正常功能不通。
+
+证据与清理
+core-results.json：36 个功能请求 + 1 个状态请求；含输入/输出、SSE、首次增量耗时和续接诊断。
+production-stream-tools.json：Responses 与 Chat 各一轮流式 function 调用及结果，共 4 个请求。
+extended-results.json：44 个参数、能力边界、资源请求；保留所有重复 warning 响应头。
+followup-results.json：JSON mode 两入口复现、实际 reasoning summary、strict 基本请求，共 4 个请求。
+cleanup.json：22 个本次生成的 response ID 已删除或确认不存在，逐一 GET 验证 404。
+其中包括 store=false 本来不落盘的响应；不是声称新建了 22 个持久化资源。
+两个本次创建的 conversation 均已删除。跟进请求均 store=false。
+复现脚本：extended_probe.py、followup_probe.py、stream_tool_probe.py。
+核心复现使用 .planning/codex-fixes-20261002/live_acceptance.py --port 18787 --final --output <新输出绝对路径>。
+注意这些脚本调用真实模型，core/stream 脚本新建资源后须按生成 ID 清理；本轮清理已完成。
+
+官方依据（本轮已实际读取官方页面）
+Responses 请求、参数与返回：
+https://developers.openai.com/api/reference/typescript/resources/responses/methods/create
+Chat Completions 参数与流式返回：
+https://developers.openai.com/api/reference/typescript/resources/chat/subresources/completions/methods/create
+Conversations：
+https://developers.openai.com/api/reference/typescript/resources/conversations/methods/create
+SSE 事件：
+https://developers.openai.com/api/docs/guides/streaming-responses
+工具调用：
+https://developers.openai.com/api/docs/guides/function-calling
+JSON mode 与 JSON Schema 区别：
+https://developers.openai.com/api/docs/guides/structured-outputs
+Codex App Server：
+https://developers.openai.com/codex/app-server
+
+官方工具调用指南当前说明 GPT-6.1 Sol 原生工具调用使用 Responses API。
+这里 Chat function 能通是桥接器转换提供的兼容能力，不代表原生 GPT-6.1 Sol Chat API 的承诺。

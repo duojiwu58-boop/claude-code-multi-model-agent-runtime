@@ -266,13 +266,11 @@ $serviceAccount = "NT SERVICE\$serviceName"
 $displayName = 'Claude Code Multi-Model Bridge'
 $packageDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $packageExe = Join-Path $packageDir 'claude-bridge.exe'
-$packageComputerHost = Join-Path $packageDir 'claude-computer-host.exe'
 $packageGui = Join-Path $packageDir 'ClaudeBridgeManager.exe'
 $bridgeSettingsTemplate = Join-Path $packageDir 'claude-settings.bridge.json'
 $installDir = Join-Path $env:ProgramFiles 'ClaudeCodeBridge'
 $programDataDir = Join-Path $env:ProgramData 'ClaudeCodeBridge'
 $serviceExe = Join-Path $installDir 'claude-bridge.exe'
-$computerHostExe = Join-Path $installDir 'claude-computer-host.exe'
 $legacyServiceExe = Join-Path $installDir 'codex-gemini-bridge.exe'
 $guiExe = Join-Path $installDir 'ClaudeBridgeManager.exe'
 $scriptsDir = Join-Path $installDir 'scripts'
@@ -294,7 +292,6 @@ else {
     [System.IO.Path]::GetFullPath($ClaudeSettingsDir)
 }
 $claudeSettings = Join-Path $claudeDir 'settings.json'
-$claudeUserConfig = Join-Path (Split-Path -Parent $claudeDir) '.claude.json'
 $picturesDir = if (Test-StringNullOrWhitespace ($ElevationUserPictures)) {
     [Environment]::GetFolderPath([Environment+SpecialFolder]::MyPictures)
 }
@@ -549,7 +546,6 @@ if ($Port -ne 18787) {
 
 $requiredFiles = @(
     $packageExe
-    $packageComputerHost
     $packageGui
     $bridgeSettingsTemplate
     (Join-Path $packageDir 'scripts\start-bridge.ps1')
@@ -778,7 +774,6 @@ else {
 }
 
 Copy-FileIfNeeded -Source $packageExe -Destination $serviceExe
-Copy-FileIfNeeded -Source $packageComputerHost -Destination $computerHostExe
 Copy-FileIfNeeded -Source $packageGui -Destination $guiExe
 Copy-FileIfNeeded `
     -Source (Join-Path $packageDir 'scripts\start-bridge.ps1') `
@@ -786,20 +781,6 @@ Copy-FileIfNeeded `
 Copy-FileIfNeeded `
     -Source (Join-Path $packageDir 'scripts\stop-bridge.ps1') `
     -Destination (Join-Path $scriptsDir 'stop-bridge.ps1')
-# LS is opt-in; install its binaries and background launcher together.
-if (Test-Path -LiteralPath (Join-Path $packageDir 'claude-ls-host.exe')) {
-    Copy-FileIfNeeded -Source (Join-Path $packageDir 'claude-ls-host.exe') -Destination (Join-Path $installDir 'claude-ls-host.exe')
-    Copy-FileIfNeeded -Source (Join-Path $packageDir 'claude-ls-launcher.exe') -Destination (Join-Path $installDir 'claude-ls-launcher.exe')
-    foreach ($lsScript in @('start-ls-host.ps1', 'manage-ls-host.ps1', 'invoke-ls-session.ps1', 'install-ls-session-task.ps1')) {
-        Copy-FileIfNeeded -Source (Join-Path $packageDir ('scripts\' + $lsScript)) -Destination (Join-Path $scriptsDir $lsScript)
-    }
-}
-if (Test-Path -LiteralPath (Join-Path $packageDir 'scripts\start-codex-host.ps1')) {
-    Copy-FileIfNeeded `
-        -Source (Join-Path $packageDir 'scripts\start-codex-host.ps1') `
-        -Destination (Join-Path $scriptsDir 'start-codex-host.ps1')
-}
-
 if ($configureGemini) {
     $escapedApiKey = $apiKey.Replace('\', '\\').Replace('"', '\"')
     Write-ProtectedUtf8TextAtomically `
@@ -810,23 +791,17 @@ if ($configureGemini) {
 }
 
 $template = ConvertFrom-JsonCompat ([System.IO.File]::ReadAllText($bridgeSettingsTemplate))
+$template['env']['ANTHROPIC_BASE_URL'] = "http://127.0.0.1:$Port"
 $template['env']['ANTHROPIC_AUTH_TOKEN'] = $localAuthToken
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if ($configureGemini) {
-    $geminiCapabilities = New-Object System.Collections.Specialized.OrderedDictionary
-    $geminiCapabilities.Add('max_output_tokens', 65536)
-    $geminiCapabilities.Add('gemini_store', $true)
-    $geminiCapabilities.Add('gemini_service_tier', 'auto')
-    $geminiCapabilities.Add('gemini_tool_choice_override', 'validated')
     $geminiTemplate = New-Object System.Collections.Specialized.OrderedDictionary
     $geminiTemplate.Add('name', 'Google Gemini')
     $geminiTemplate.Add('model', 'gemini-3.8-flash')
     $geminiTemplate.Add('context_window', 1048576)
     $geminiTemplate.Add('base_url', 'https://generativelanguage.googleapis.com/v1beta')
-    $geminiTemplate.Add('protocol', 'gemini-interactions')
+    $geminiTemplate.Add('protocol', 'gemini')
     $geminiTemplate.Add('bridge_managed_credentials', $true)
-    $geminiTemplate.Add('identity', 'Google Gemini (gemini-3.8-flash)')
-    $geminiTemplate.Add('capabilities', $geminiCapabilities)
     if ([System.IO.File]::Exists($geminiProfile)) {
         Copy-Item `
             -Path $geminiProfile `
@@ -855,6 +830,7 @@ elseif ($null -eq $settings['env']) {
     $settings['env'] = @{}
 }
 $previousEnv = $null
+$existingInstallMetadata = $null
 if ([System.IO.File]::Exists($installMetadataFile)) {
     try {
         $existingInstallMetadata = ConvertFrom-JsonCompat (
@@ -884,6 +860,20 @@ if ($null -eq $previousEnv) {
         }
     )
 }
+# Restore old installer-owned model aliases only if the user has not edited them.
+if ($existingInstallMetadata -is [System.Collections.IDictionary] -and $existingInstallMetadata.ContainsKey('installed_env')) {
+    foreach ($entry in @($existingInstallMetadata['installed_env'])) {
+        $name = [string]$entry['name']
+        if ($template['env'].ContainsKey($name) -or -not $settings['env'].ContainsKey($name) -or
+            $settings['env'][$name] -ne $entry['value']) { continue }
+        $original = @($previousEnv | Where-Object { $_['name'] -eq $name } | Select-Object -First 1)
+        if ($original.Count -eq 1 -and $original[0]['existed']) {
+            $settings['env'][$name] = $original[0]['value']
+        } else {
+            [void]$settings['env'].Remove($name)
+        }
+    }
+}
 foreach ($propertyName in $template['env'].Keys) {
     $settings['env'][$propertyName] = $template['env'][$propertyName]
 }
@@ -909,43 +899,29 @@ Write-ProtectedUtf8TextAtomically `
     -Contents (ConvertTo-JsonCompat ($installMetadata)) `
     -Acl $installSecretAcl
 
-try {
-    if ([System.IO.File]::Exists($claudeUserConfig)) {
-        Copy-Item `
-            -Path $claudeUserConfig `
-            -Destination "$claudeUserConfig.backup-$timestamp" `
-            -Force
-        $claudeUser = ConvertFrom-JsonCompat ([System.IO.File]::ReadAllText($claudeUserConfig))
+
+# Retire only registrations pointing at this installation's former tool hosts.
+$oldUserConfig = Join-Path (Split-Path -Parent $claudeDir) '.claude.json'
+if ([System.IO.File]::Exists($oldUserConfig)) {
+    try {
+        $oldConfig = ConvertFrom-JsonCompat ([IO.File]::ReadAllText($oldUserConfig))
+        $servers = $oldConfig['mcpServers']
+        if ($servers -is [System.Collections.IDictionary]) {
+            $oldImage = $servers['gemini-image']
+            $oldComputer = $servers['gemini-computer']
+            $removeImage = $null -ne $oldImage -and $oldImage['url'] -eq "http://127.0.0.1:$Port/mcp" -and $oldImage['type'] -eq 'http'
+            $removeComputer = $null -ne $oldComputer -and $oldComputer['command'] -eq (Join-Path $installDir 'claude-computer-host.exe') -and ($oldComputer['args'] -join ' ') -eq '--stdio-mcp'
+            if ($removeImage -or $removeComputer) {
+                Copy-Item -LiteralPath $oldUserConfig -Destination "$oldUserConfig.backup-$timestamp"
+                if ($removeImage) { [void]$servers.Remove('gemini-image') }
+                if ($removeComputer) { [void]$servers.Remove('gemini-computer') }
+                Write-Utf8TextAtomically -Path $oldUserConfig -Contents (ConvertTo-JsonCompat $oldConfig)
+            }
+        }
     }
-    else {
-        $claudeUser = @{}
+    catch {
+        Write-Warning "无法迁移旧 MCP 配置：$($_.Exception.Message)"
     }
-    if (-not $claudeUser.ContainsKey('mcpServers')) {
-        $claudeUser['mcpServers'] = @{}
-    }
-    elseif ($null -eq $claudeUser['mcpServers']) {
-        $claudeUser['mcpServers'] = @{}
-    }
-    $imageMcp = New-Object PSObject -Property @{
-        type = 'http'
-        url = "http://127.0.0.1:$Port/mcp"
-        headers = (New-Object PSObject -Property @{
-            Authorization = "Bearer $localAuthToken"
-        })
-    }
-    $claudeUser['mcpServers']['gemini-image'] = $imageMcp
-    $computerMcp = New-Object PSObject -Property @{
-        type = 'stdio'
-        command = $computerHostExe
-        args = @('--stdio-mcp')
-    }
-    $claudeUser['mcpServers']['gemini-computer'] = $computerMcp
-    Write-Utf8TextAtomically `
-        -Path $claudeUserConfig `
-        -Contents (ConvertTo-JsonCompat ($claudeUser))
-}
-catch {
-    Write-Warning "无法自动注册 Gemini 生图或 Computer Use MCP 工具：$($_.Exception.Message)"
 }
 
 $binaryPath = "`"$serviceExe`" --windows-service"
@@ -1149,13 +1125,6 @@ if (-not $SkipShortcuts) {
     }
 }
 
-if (Test-Path -LiteralPath (Join-Path $scriptsDir 'install-ls-session-task.ps1')) {
-    $lsPwsh = Get-Command pwsh.exe -ErrorAction Stop
-    & $lsPwsh.Source -NoProfile -NonInteractive -File (Join-Path $scriptsDir 'install-ls-session-task.ps1') -InstallDir $installDir
-    $lsTaskInstallExit = $LASTEXITCODE
-    if ($lsTaskInstallExit -ne 0) { throw "Interactive LS task installation failed: $lsTaskInstallExit" }
-}
-
 $service = Get-Service -Name $serviceName
 $serviceStartDeadline = [DateTime]::UtcNow.AddSeconds(60)
 $lastServiceStartError = $null
@@ -1251,6 +1220,5 @@ Write-Host "  生图目录：$imageDir"
 Write-Host "  Claude 配置：$claudeSettings"
 Write-Host "  Provider 配置：$providersDir"
 Write-Host "  Gemini：$(if ($configureGemini) { '已配置' } else { '未配置（可稍后添加）' })"
-Write-Host "  Computer Host：$computerHostExe（由 Claude Code 通过 stdio MCP 自动启动）"
 Write-Host ''
-Write-Host '请重新启动正在运行的 Claude Code 会话，使环境配置、生图和 Computer Use 工具生效。'
+Write-Host '请在客户端使用与活动 Provider 相同的原生协议和真实模型 ID。'

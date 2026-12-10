@@ -256,31 +256,6 @@ if ([System.IO.File]::Exists($installMetadataFile)) {
     }
 }
 
-if ([System.IO.File]::Exists($claudeUserConfig)) {
-    try {
-        $claudeUser = ConvertFrom-JsonCompat ([System.IO.File]::ReadAllText($claudeUserConfig))
-        if ($claudeUser -is [System.Collections.IDictionary] -and
-            $claudeUser.ContainsKey('mcpServers') -and
-            $null -ne $claudeUser['mcpServers'] -and
-            $claudeUser['mcpServers'] -is [System.Collections.IDictionary] -and
-            ($claudeUser['mcpServers'].ContainsKey('gemini-image') -or
-             $claudeUser['mcpServers'].ContainsKey('gemini-computer'))) {
-            Copy-Item `
-                -Path $claudeUserConfig `
-                -Destination "$claudeUserConfig.backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')" `
-                -Force
-            [void]$claudeUser['mcpServers'].Remove('gemini-image')
-            [void]$claudeUser['mcpServers'].Remove('gemini-computer')
-            Write-Utf8TextAtomically `
-                -Path $claudeUserConfig `
-                -Contents (ConvertTo-JsonCompat ($claudeUser))
-        }
-    }
-    catch {
-        Write-Warning "无法移除 Gemini 生图或 Computer Use MCP 工具配置：$($_.Exception.Message)"
-    }
-}
-
 if ([System.IO.Directory]::Exists($computerHostDir)) {
     $expectedComputerHostDir = [System.IO.Path]::GetFullPath(
         (Join-Path $targetUserLocalAppData 'ClaudeCodeBridge\ComputerHost')

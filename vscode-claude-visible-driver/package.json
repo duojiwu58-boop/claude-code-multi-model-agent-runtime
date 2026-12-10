@@ -1,0 +1,33 @@
+{
+  "name": "claude-visible-driver",
+  "displayName": "Claude Visible Driver",
+  "description": "Routes workspace requests into the native Claude Code editor panel.",
+  "version": "0.1.0",
+  "publisher": "codex-local",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:claude-visible.processPendingRequest"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "claude-visible.processPendingRequest",
+        "title": "Claude Visible: Process Pending Request"
+      }
+    ],
+    "configuration": {
+      "title": "Claude Visible",
+      "properties": {
+        "claudeVisible.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Process .claude-visible-request.json in this workspace and open it in Claude Code's native panel."
+        }
+      }
+    }
+  }
+}

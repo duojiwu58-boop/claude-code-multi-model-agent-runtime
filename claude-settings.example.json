@@ -1,17 +1,8 @@
 {
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:18787",
-    "ANTHROPIC_AUTH_TOKEN": "local-gemini-bridge",
+    "ANTHROPIC_AUTH_TOKEN": "<LOCAL_BRIDGE_TOKEN>",
     "ANTHROPIC_API_KEY": "",
-    "ANTHROPIC_MODEL": "gemini-3.8-flash",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "gemini-3.8-flash",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "gemini-3.8-flash",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gemini-3.8-flash",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "gemini-3.8-flash",
-    "CLAUDE_CODE_EFFORT_LEVEL": "high",
-    "CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK": "1",
-    "CLAUDE_BRIDGE_UPSTREAM_IDENTITY": "Google Gemini (gemini-3.8-flash)",
-    "CLAUDE_BRIDGE_IDENTITY_OVERRIDE": "true",
     "NO_PROXY": "127.0.0.1,localhost"
   }
 }

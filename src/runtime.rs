@@ -73,11 +73,6 @@ where
     let local_auth_token = resolve_local_auth_token()?;
     let listen = env::var("GEMINI_BRIDGE_LISTEN").unwrap_or_else(|_| "127.0.0.1:18787".to_string());
     let address = validate_loopback_listen(&listen)?;
-    let upstream_url = env::var("GEMINI_BRIDGE_UPSTREAM").unwrap_or_else(|_| {
-        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".to_string()
-    });
-    let model =
-        env::var("GEMINI_BRIDGE_MODEL").unwrap_or_else(|_| DEFAULT_GEMINI_MODEL.to_string());
     let settings_dir = env::var("CLAUDE_SETTINGS_DIR")
         .map(PathBuf::from)
         .or_else(|_| env::var("USERPROFILE").map(|profile| PathBuf::from(profile).join(".claude")))
@@ -99,157 +94,36 @@ where
                 .map_err(|_| env::VarError::NotPresent)
         })
         .map_err(|_| "Cannot resolve bridge state file path".to_string())?;
-    let image_output_dir = env::var("GEMINI_BRIDGE_IMAGE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            settings_dir
-                .parent()
-                .unwrap_or(&settings_dir)
-                .join("Pictures")
-                .join("ClaudeCodeBridge")
-        });
-    fs::create_dir_all(&image_output_dir).map_err(|err| {
-        format!(
-            "Cannot create generated image directory '{}': {err}",
-            image_output_dir.display()
-        )
-    })?;
-    let image_model =
-        env::var("GEMINI_BRIDGE_IMAGE_MODEL").unwrap_or_else(|_| DEFAULT_IMAGE_MODEL.to_string());
-    let image_upstream_url = env::var("GEMINI_BRIDGE_IMAGE_UPSTREAM")
-        .unwrap_or_else(|_| DEFAULT_IMAGE_UPSTREAM.to_string());
-    let local_bridge_base_url = format!("http://{listen}");
-    let mut loaded_profiles =
-        load_provider_profiles(&providers_dir, &settings_dir, &local_bridge_base_url)
-            .map_err(|err| format!("Cannot load provider profiles: {err}"))?;
-    apply_ls_model_preferences(&mut loaded_profiles.profiles, &bridge_state_path);
-    let active_profile = select_initial_profile(&loaded_profiles.profiles, &bridge_state_path);
-    let proxy_url = load_persisted_gemini_proxy(&bridge_state_path).unwrap_or_else(|| {
+    let gemini_proxy = load_persisted_gemini_proxy(&bridge_state_path).unwrap_or_else(|| {
         env::var("GEMINI_BRIDGE_PROXY")
             .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
+            .filter(|s| !s.trim().is_empty())
     });
-    let gemini_client = build_gemini_client(proxy_url.as_deref(), None)?;
-    let gemini_thinking_level = load_persisted_gemini_thinking_level(&bridge_state_path);
-    let reasoning_efforts = load_persisted_reasoning_efforts(&bridge_state_path);
-    let interaction_continuations = load_interaction_continuation_cache(
-        &interaction_continuation_state_path(&bridge_state_path),
-    );
-
+    let mut profiles = load_profiles(
+        &providers_dir,
+        &settings_dir,
+        address,
+        gemini_proxy.as_deref(),
+    )?;
+    let active_file = restore_profile_settings(&mut profiles, &bridge_state_path);
     let state = Arc::new(AppState {
-        ls_lifecycle: Default::default(),
-        gemini_transport: Arc::new(RwLock::new(GeminiTransport {
-            client: gemini_client,
-            proxy_url,
-        })),
-        gemini_thinking_level: Arc::new(RwLock::new(gemini_thinking_level)),
-        reasoning_efforts: Arc::new(RwLock::new(reasoning_efforts)),
-        fallback_api_key,
+        openai_continuations: Default::default(),
+        gemini_continuations: gemini_messages::continuations(&bridge_state_path),
+        routing: RwLock::new(ProviderRoutingState {
+            profiles,
+            active_file,
+        }),
         local_auth_token,
-        upstream_url,
-        model,
-        thought_signatures: Arc::new(RwLock::new(IndexMap::new())),
-        interaction_continuations: Arc::new(RwLock::new(interaction_continuations)),
-        computer: Arc::new(ComputerBroker),
-        vision_cache: Arc::new(tokio::sync::Mutex::new(IndexMap::new())),
-        gemini_file_cache: Arc::new(tokio::sync::Mutex::new(IndexMap::new())),
-        routing: Arc::new(RwLock::new(ProviderRoutingState {
-            profiles: loaded_profiles.profiles,
-            active_file: active_profile,
-            source: loaded_profiles.source,
-        })),
-        shutdown_tx,
+        fallback_api_key,
         settings_dir,
         providers_dir,
         bridge_state_path,
-        image_output_dir,
-        image_model,
-        image_upstream_url,
-        local_bridge_base_url,
-        admin_state_lock: Arc::new(tokio::sync::Mutex::new(())),
+        listen: address,
+        gemini_proxy,
+        shutdown_tx,
+        admin_state_lock: Default::default(),
     });
-
-    api_background_recover(&state)?;
-    let protected_routes = Router::new()
-        .route("/v1/responses", post(responses))
-        .route("/v1/chat/completions", post(api_chat).get(api_chat_list))
-        .route(
-            "/v1/chat/completions/{id}",
-            get(api_chat_get)
-                .post(api_chat_update)
-                .delete(api_chat_delete),
-        )
-        .route("/v1/chat/completions/{id}/messages", get(api_chat_messages))
-        .route("/v1/responses/compact", post(api_compact))
-        .route("/v1/responses/input_tokens", post(api_input_tokens))
-        .route(
-            "/v1/responses/{id}",
-            get(api_response_retrieve).delete(api_response_delete),
-        )
-        .route("/v1/responses/{id}/cancel", post(api_response_cancel))
-        .route("/v1/files", get(api_file_list).post(api_file_create))
-        .route("/v1/files/{id}", get(api_file_get).delete(api_file_delete))
-        .route("/v1/files/{id}/content", get(api_file_content))
-        .route("/v1/responses/{id}/input_items", get(api_response_inputs))
-        .route("/v1/conversations", post(api_conversation_create))
-        .route(
-            "/v1/conversations/{id}",
-            get(api_conversation_get)
-                .post(api_conversation_update)
-                .delete(api_conversation_delete),
-        )
-        .route(
-            "/v1/conversations/{id}/items",
-            get(api_conversation_items).post(api_conversation_append),
-        )
-        .route(
-            "/v1/conversations/{id}/items/{item}",
-            get(api_conversation_item_get).delete(api_conversation_item_delete),
-        )
-        .route("/v1/messages", post(anthropic_messages))
-        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
-        .route("/mcp", post(mcp))
-        .route("/admin/status", get(admin_status))
-        .route("/admin/ls/status", post(admin_ls))
-        .route("/admin/ls/models", post(admin_ls))
-        .route("/admin/ls/model", post(admin_set_ls_model))
-        .route("/admin/ls/interactions", post(admin_ls))
-        .route("/admin/ls/respond", post(admin_ls))
-        .route("/admin/ls/cancel", post(admin_ls))
-        .route("/admin/ls/resume", post(admin_ls))
-        .route("/admin/profiles", get(admin_profiles))
-        .route("/admin/active-profile", post(admin_set_active_profile))
-        .route("/admin/reload-profiles", post(admin_reload_profiles))
-        .route("/admin/profiles/test", post(admin_profile_test))
-        .route("/admin/gemini-proxy", post(admin_set_gemini_proxy))
-        .route("/admin/gemini-proxy/test", post(admin_test_gemini_proxy))
-        .route(
-            "/admin/gemini-thinking-level",
-            post(admin_set_gemini_thinking_level),
-        )
-        .route("/admin/reasoning-effort", post(admin_set_reasoning_effort))
-        .route("/admin/shutdown", post(admin_shutdown))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            api_native_resources,
-        ))
-        .route_layer(middleware::from_fn(api_error_contract))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_local_auth,
-        ));
-
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/v1/models", get(models))
-        .route("/v1/models/{model_id}", get(model_by_id))
-        .merge(protected_routes)
-        .fallback(unsupported_api)
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state.clone());
-
+    let app = native_router(state.clone());
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|err| format!("Cannot listen on {address}: {err}"))?;
@@ -259,14 +133,7 @@ where
     }
 
     on_started()?;
-    let ls_maintenance = tokio::spawn(maintain_ls(state.clone(), shutdown_rx.clone()));
-
-    info!("Claude Code bridge listening on http://{address}");
-    info!(
-        "Upstream model: {}",
-        env::var("GEMINI_BRIDGE_MODEL").unwrap_or_else(|_| DEFAULT_GEMINI_MODEL.into())
-    );
-
+    info!("Native protocol bridge listening on http://{address}");
     let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
     let server = std::future::IntoFuture::into_future(
         axum::serve(listener, app).with_graceful_shutdown(async {
@@ -281,9 +148,6 @@ where
             finish_server_with_timeout(server.as_mut(), GRACEFUL_SHUTDOWN_TIMEOUT).await
         }
     };
-    ls_maintenance.abort();
-    let _ = ls_maintenance.await;
-    state.ls_lifecycle.write().await.stop().await?;
     result
 }
 
@@ -359,71 +223,6 @@ fn local_request_authorized(headers: &HeaderMap, expected_token: &str) -> bool {
     bearer_token(headers)
         .as_deref()
         .is_some_and(|actual| constant_time_token_eq(actual, expected_token))
-}
-
-async fn require_local_auth(
-    State(state): State<Arc<AppState>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    if local_request_authorized(request.headers(), &state.local_auth_token) {
-        return next.run(request).await;
-    }
-
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(json!({
-            "error": {
-                "type": "authentication_error",
-                "message": "Missing or invalid local bridge token"
-            }
-        })),
-    )
-        .into_response()
-}
-
-// Anthropic API surfaces clients may probe that this bridge cannot serve
-// because the upstream providers do not offer them. Matching them explicitly
-// lets the fallback answer 501 with a useful message instead of a bare 404.
-const UNSUPPORTED_ANTHROPIC_API_PREFIXES: &[&str] =
-    &["/v1/messages/batches", "/v1/files", "/v1/organizations"];
-
-async fn unsupported_api(uri: Uri) -> Response {
-    let path = uri.path();
-    let known_but_unsupported = UNSUPPORTED_ANTHROPIC_API_PREFIXES.iter().any(|prefix| {
-        path == *prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-    });
-    if known_but_unsupported {
-        return anthropic_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "api_error",
-            &format!(
-                "The Anthropic API at '{path}' is not implemented by this bridge because the upstream provider does not offer it"
-            ),
-        );
-    }
-    if path == "/v1/complete" {
-        return anthropic_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "api_error",
-            "Text Completions is retired; use POST /v1/messages",
-        );
-    }
-    if path == "/v1/chat/completions" {
-        return anthropic_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "api_error",
-            "This bridge exposes the Anthropic dialect; use POST /v1/messages",
-        );
-    }
-    anthropic_error(
-        StatusCode::NOT_FOUND,
-        "not_found_error",
-        &format!("No route for '{path}'"),
-    )
 }
 
 fn resolve_fallback_api_key() -> Result<Option<String>, String> {

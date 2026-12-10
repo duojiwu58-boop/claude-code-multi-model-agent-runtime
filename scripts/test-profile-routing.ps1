@@ -23,14 +23,15 @@ try {
     $switchBody = @{
         file = $ProfileFile
     } | ConvertTo-Json
-    Invoke-RestMethod `
+    $selected = Invoke-RestMethod `
         -Uri "$baseUrl/admin/active-profile" `
         -Method Post `
         -Headers $adminHeaders `
         -ContentType 'application/json' `
         -Body $switchBody `
-        -TimeoutSec 5 | Out-Null
+        -TimeoutSec 5
 
+    if ($selected.active_profile.transport -ne 'anthropic') { throw 'Select an Anthropic protocol profile for this test.' }
     $headers = @{
         Authorization = "Bearer $localAuthToken"
     }
@@ -38,7 +39,7 @@ try {
         $headers['anthropic-version'] = '2023-06-01'
     }
     $messageBody = @{
-        model = 'bridge-selected-model'
+        model = $selected.active_profile.model
         max_tokens = 128
         stream = $false
         messages = @(

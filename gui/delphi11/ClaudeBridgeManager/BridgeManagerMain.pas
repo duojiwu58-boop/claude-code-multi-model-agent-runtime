@@ -31,6 +31,10 @@ type
     BaseUrl: string;
     Proxy: string;
     Route: string;
+    Effort: string;
+    EffortChoices: TArray<string>;
+    EffortLocked: Boolean;
+    Protocol: string;
     FileName: string;
     Active: Boolean;
   end;
@@ -40,24 +44,18 @@ type
     HasProfile: Boolean;
     Model: string;
     FileName: string;
-    Transport: string;
-    ThinkingLevel: string;
-    ThinkingChoices: string;
-    ThinkingLocked: Boolean;
-    ProviderReasoningSupported: Boolean;
-    ProviderReasoningChoices: string;
-    ProviderReasoningCurrent: string;
     Stamp: string;
     SettingsDir: string;
     Detail: string;
-    LsControls: string;
   end;
 
   TMainForm = class(TForm)
   private
     FBridgeUrl: string;
     FLocalAuthToken: string;
-    FProfileFiles: TStringList;
+    FRows: TArray<TProfileRow>;
+    FEffortBox: TComboBox;
+    FEffortLabel: TLabel;
     FActiveFile: string;
     FBridgeRoot: string;
     FTopPanel: TPanel;
@@ -68,18 +66,6 @@ type
     FStatusLabel: TLabel;
     FCurrentModelLabel: TLabel;
     FHintLabel: TLabel;
-    FLsPanel: TPanel;
-    FLsModel, FLsReasoning: TComboBox;
-    FLsGroups: string;
-    FLastLsControls: string;
-    FLsCurrentModel: string;
-    FUpdatingLs: Boolean;
-    FThinkingGroup: TRadioGroup;
-    FProviderReasoningGroup: TRadioGroup;
-    FProviderReasoningChoices: TStringList;
-    FProviderReasoningCurrent: string;
-    FProviderReasoningSupported: Boolean;
-    FUpdatingProviderReasoningUi: Boolean;
     FContentPanel: TPanel;
     FListPanel: TPanel;
     FListTitleLabel: TLabel;
@@ -104,14 +90,7 @@ type
     FProfilesBusy: Boolean;
     FProfilesLoaded: Boolean;
     FSettingsStamp: string;
-    FThinkingLevel: string;
-    FThinkingLocked: Boolean;
-    FUpdatingThinkingUi: Boolean;
     FWorkerCount: Integer;
-    procedure ApplyLsControls(const ASnapshot: TStatusSnapshot);
-    procedure LsModelChange(Sender: TObject);
-    procedure LsReasoningChange(Sender: TObject);
-    procedure SetLsModelAsync(const AModel: string);
     procedure FormShown(Sender: TObject);
     procedure FormResize(Sender: TObject);
     procedure RefreshClick(Sender: TObject);
@@ -119,8 +98,6 @@ type
     procedure TestSelectedClick(Sender: TObject);
     procedure StartClick(Sender: TObject);
     procedure StopClick(Sender: TObject);
-    procedure ThinkingLevelClick(Sender: TObject);
-    procedure ProviderReasoningClick(Sender: TObject);
     procedure PollTimer(Sender: TObject);
     procedure ProfileDblClick(Sender: TObject);
     procedure ListSelectItem(Sender: TObject; Item: TListItem;
@@ -132,15 +109,13 @@ type
     procedure SetBusy(const ABusy: Boolean);
     procedure RefreshStatusAsync(const AQuiet: Boolean);
     procedure StartProfilesRefresh(const AQuiet: Boolean);
-    procedure SwitchProfileAsync(const AFileName: string);
+    procedure UpdateProfileAsync(const AFileName: string; const AEffort: string = '');
+    procedure UpdateEffortControl;
+    procedure EffortSelected(Sender: TObject);
     procedure TestProfileAsync(const AFileName: string);
-    procedure SetThinkingLevelAsync(const ALevel: string);
-    procedure SetProviderReasoningAsync(const ALevel: string);
     procedure StartStopAsync(const AStart: Boolean);
     procedure ApplyStatusSnapshot(const ASnapshot: TStatusSnapshot;
       const AQuiet: Boolean);
-    procedure ApplyThinkingControls(const ASnapshot: TStatusSnapshot);
-    procedure ApplyProviderReasoningControls(const ASnapshot: TStatusSnapshot);
     procedure FillProfileList(const ARows: TArray<TProfileRow>);
     procedure AdjustProfileColumns;
     procedure SetBridgeState(const AOnline: Boolean; const ADetail: string);
@@ -150,7 +125,6 @@ type
       AJson: string): TJSONObject;
     function JsonText(AObject: TJSONObject; const AName: string): string;
     function JsonBool(AObject: TJSONObject; const AName: string): Boolean;
-    function JsonArrayText(AObject: TJSONObject; const AName: string): string;
     function ProbeStageName(const AStage: string): string;
     function ProbeTransportName(const ATransport: string): string;
     function LocalizeProbeMessage(const AMessage: string): string;
@@ -186,6 +160,8 @@ const
   PROBE_RESPONSE_TIMEOUT_MS = 45000;
   SCRIPT_PROCESS_TIMEOUT_MS = 5 * 60 * 1000;
   LOG_MAX_LINES = 500;
+  EFFORT_VALUES: array[0..4] of string = ('default', 'low', 'medium', 'high', 'xhigh');
+  EFFORT_CAPTIONS: array[0..4] of string = ('模型默认', '低 (low)', '中 (medium)', '高 (high)', '极高 (xhigh)');
   DWMWA_WINDOW_CORNER_PREFERENCE = 33;
   DWMWCP_ROUND = 2;
 
@@ -218,8 +194,6 @@ begin
     Icon.Assign(Application.Icon);
 
     LStage := '创建配置列表';
-    FProfileFiles := TStringList.Create;
-    FProviderReasoningChoices := TStringList.Create;
     FBridgeRoot := FindBridgeRoot;
     FBridgeUrl := ResolveBridgeUrl;
     FLocalAuthToken := ReadLocalAuthToken;
@@ -239,8 +213,6 @@ end;
 destructor TMainForm.Destroy;
 begin
   FPollTimer.Enabled := False;
-  FProviderReasoningChoices.Free;
-  FProfileFiles.Free;
   inherited;
 end;
 
@@ -309,53 +281,6 @@ begin
   FCurrentModelLabel.Caption := '当前模型：-';
   FCurrentModelLabel.Font.Name := 'Segoe UI';
   FCurrentModelLabel.Font.Color := $00606060;
-
-  FThinkingGroup := TRadioGroup.Create(Self);
-  FThinkingGroup.Parent := FTopPanel;
-  FThinkingGroup.SetBounds(596, 78, 400, 70);
-  FThinkingGroup.Caption := 'Gemini Thinking（下一请求生效）';
-  FThinkingGroup.Columns := 3;
-  FThinkingGroup.Items.Add('低');
-  FThinkingGroup.Items.Add('中');
-  FThinkingGroup.Items.Add('高');
-  FThinkingGroup.ItemIndex := -1;
-  FThinkingGroup.Enabled := False;
-  FThinkingGroup.OnClick := ThinkingLevelClick;
-
-  // Provider Reasoning 与 Gemini Thinking 共用同一块布局，后创建因此位于
-  // 上层：Qwen/DeepSeek 活动时显示并隐藏 Gemini 组，反之亦然，两个控件
-  // 任何时刻都不会同时可操作。
-  FProviderReasoningGroup := TRadioGroup.Create(Self);
-  FProviderReasoningGroup.Parent := FTopPanel;
-  FProviderReasoningGroup.SetBounds(596, 78, 400, 70);
-  FProviderReasoningGroup.Caption := 'Provider Reasoning（下一请求生效）';
-  FProviderReasoningGroup.Columns := 4;
-  FProviderReasoningGroup.ItemIndex := -1;
-  FProviderReasoningGroup.Enabled := False;
-  FProviderReasoningGroup.Visible := False;
-  FProviderReasoningGroup.OnClick := ProviderReasoningClick;
-
-  FLsPanel := TPanel.Create(Self);
-  FLsPanel.Parent := FTopPanel;
-  FLsPanel.SetBounds(596, 78, 400, 70);
-  FLsPanel.BevelOuter := bvNone;
-  FLsPanel.Visible := False;
-  with TLabel.Create(Self) do
-  begin
-    Parent := FLsPanel;
-    SetBounds(0, 0, 400, 20);
-    Caption := 'LS 模型 / 推理档位 · Turbo · 自动审批（新会话生效）';
-  end;
-  FLsModel := TComboBox.Create(Self);
-  FLsModel.Parent := FLsPanel;
-  FLsModel.SetBounds(0, 24, 270, 28);
-  FLsModel.Style := csDropDownList;
-  FLsModel.OnChange := LsModelChange;
-  FLsReasoning := TComboBox.Create(Self);
-  FLsReasoning.Parent := FLsPanel;
-  FLsReasoning.SetBounds(280, 24, 120, 28);
-  FLsReasoning.Style := csDropDownList;
-  FLsReasoning.OnChange := LsReasoningChange;
 
   FRefreshButton := TButton.Create(Self);
   FRefreshButton.Parent := FTopPanel;
@@ -447,7 +372,7 @@ begin
   FListPanel.BevelOuter := bvNone;
   FListPanel.Color := clWhite;
   FListPanel.ParentBackground := False;
-  FListPanel.Padding.SetBounds(16, 52, 16, 12);
+  FListPanel.Padding.SetBounds(16, 86, 16, 12);
 
   FListTitleLabel := TLabel.Create(Self);
   FListTitleLabel.Parent := FListPanel;
@@ -480,6 +405,18 @@ begin
   FTestResultLabel.Font.Size := 10;
   FTestResultLabel.Font.Color := $00606060;
   FTestResultLabel.AutoSize := False;
+
+  FEffortLabel := TLabel.Create(Self);
+  FEffortLabel.Parent := FListPanel;
+  FEffortLabel.SetBounds(16, 53, 138, 20);
+  FEffortLabel.Caption := '推理档位';
+  FEffortBox := TComboBox.Create(Self);
+  FEffortBox.Parent := FListPanel;
+  FEffortBox.SetBounds(152, 49, 144, 28);
+  FEffortBox.Style := csDropDownList;
+  FEffortBox.Enabled := False;
+  FEffortBox.OnSelect := EffortSelected;
+  FEffortLabel.FocusControl := FEffortBox;
 
   FProfileList := TListView.Create(Self);
   FProfileList.Parent := FListPanel;
@@ -559,11 +496,6 @@ begin
       FStartButton.Left - CONTROL_GAP - FSwitchButton.Width;
     FRefreshButton.Left :=
       FSwitchButton.Left - CONTROL_GAP - FRefreshButton.Width;
-    FThinkingGroup.Left :=
-      FTopPanel.ClientWidth - EDGE_MARGIN - FThinkingGroup.Width;
-    FLsPanel.Left := FTopPanel.ClientWidth - EDGE_MARGIN - FLsPanel.Width;
-    FProviderReasoningGroup.Left :=
-      FTopPanel.ClientWidth - EDGE_MARGIN - FProviderReasoningGroup.Width;
   end;
 
   if Assigned(FStatusBar) then
@@ -717,31 +649,6 @@ end;
 function TMainForm.JsonBool(AObject: TJSONObject; const AName: string): Boolean;
 begin
   Result := SameText(JsonText(AObject, AName), 'true');
-end;
-
-// 字符串数组 → 逗号连接的纯文本（如 status 的 choices），供 TStringList
-// DelimitedText 直接解析；空数组返回空串。
-function TMainForm.JsonArrayText(AObject: TJSONObject; const AName: string): string;
-var
-  LArray: TJSONValue;
-  LItem: TJSONValue;
-  I: Integer;
-begin
-  Result := '';
-  if not Assigned(AObject) then
-    Exit;
-  LArray := AObject.Values[AName];
-  if not (LArray is TJSONArray) then
-    Exit;
-  for I := 0 to TJSONArray(LArray).Count - 1 do
-  begin
-    LItem := TJSONArray(LArray).Items[I];
-    if not (LItem is TJSONString) then
-      Continue;
-    if Result <> '' then
-      Result := Result + ',';
-    Result := Result + TJSONString(LItem).Value;
-  end;
 end;
 
 function TMainForm.GetJsonWith(AClient: THTTPClient; const APath: string): TJSONObject;
@@ -919,8 +826,6 @@ begin
     FTestButton.Enabled := False;
     FStartButton.Enabled := False;
     FStopButton.Enabled := False;
-    FThinkingGroup.Enabled := False;
-    FProviderReasoningGroup.Enabled := False;
     Screen.Cursor := crHourGlass;
   end
   else
@@ -930,13 +835,9 @@ begin
     FProfileList.Enabled := True;
     // 探测在途时保持“测试”按钮禁用，防止重复探测。
     FTestButton.Enabled := (FStatusLabel.Tag = 1) and not FTestInFlight;
-    FThinkingGroup.Enabled :=
-      (FStatusLabel.Tag = 1) and (FThinkingLevel <> '') and not FThinkingLocked;
-    FProviderReasoningGroup.Enabled :=
-      (FStatusLabel.Tag = 1) and FProviderReasoningSupported and
-      (FProviderReasoningCurrent <> '');
     RefreshStatusAsync(True);
   end;
+  UpdateEffortControl;
 end;
 
 procedure TMainForm.SetBridgeState(
@@ -965,8 +866,6 @@ begin
     FStatusPanel.Color := $00EDEFFB;
     FStatusLabel.Tag := 0;
     FCurrentModelLabel.Caption := '当前模型：-';
-    FThinkingGroup.Enabled := False;
-    FProviderReasoningGroup.Enabled := False;
     FSwitchButton.Enabled := False;
     FTestButton.Enabled := False;
     FStopButton.Enabled := False;
@@ -980,6 +879,7 @@ begin
     FStartButton.Enabled := False;
     FStopButton.Enabled := False;
   end;
+  UpdateEffortControl;
   FStatusBar.Panels[0].Text := ADetail;
 end;
 
@@ -995,7 +895,6 @@ begin
       LClient: THTTPClient;
       LJson: TJSONObject;
       LProfile: TJSONObject;
-      LControl: TJSONObject;
       LSnapshot: TStatusSnapshot;
     begin
       LSnapshot := Default(TStatusSnapshot);
@@ -1011,31 +910,6 @@ begin
               LSnapshot.HasProfile := True;
               LSnapshot.Model := JsonText(LProfile, 'model');
               LSnapshot.FileName := JsonText(LProfile, 'file');
-              LSnapshot.Transport := JsonText(LProfile, 'transport');
-            end;
-            if LJson.Values['ls_host'] is TJSONObject then
-            begin
-              LControl := TJSONObject(LJson.Values['ls_host']);
-              LSnapshot.LsControls := LControl.ToJSON;
-              LSnapshot.Detail := 'LS Host: ' + JsonText(LControl, 'status');
-              if JsonText(LControl, 'engine_version') <> '' then
-                LSnapshot.Detail := LSnapshot.Detail + ' / ' +
-                  JsonText(LControl, 'engine_version');
-            end;
-            LSnapshot.ThinkingLevel := JsonText(
-              LJson,
-              'gemini_thinking_level'
-            );
-            LSnapshot.ThinkingLocked := JsonBool(LJson, 'gemini_thinking_locked');
-            LSnapshot.ThinkingChoices := JsonArrayText(LJson, 'gemini_thinking_choices');
-            if LJson.Values['reasoning_effort_control'] is TJSONObject then
-            begin
-              LControl := TJSONObject(LJson.Values['reasoning_effort_control']);
-              LSnapshot.ProviderReasoningSupported :=
-                JsonBool(LControl, 'supported');
-              LSnapshot.ProviderReasoningChoices :=
-                JsonArrayText(LControl, 'choices');
-              LSnapshot.ProviderReasoningCurrent := JsonText(LControl, 'current');
             end;
             LSnapshot.Stamp := JsonText(LJson, 'config_stamp');
             if LSnapshot.Stamp = '' then
@@ -1094,9 +968,6 @@ begin
     end;
     if ASnapshot.SettingsDir <> '' then
       FStatusBar.Panels[1].Text := '配置目录：' + ASnapshot.SettingsDir;
-    ApplyThinkingControls(ASnapshot);
-    ApplyProviderReasoningControls(ASnapshot);
-    ApplyLsControls(ASnapshot);
     LStampChanged :=
       (ASnapshot.Stamp <> '') and (ASnapshot.Stamp <> FSettingsStamp);
     if LStampChanged then
@@ -1108,119 +979,8 @@ begin
   else
   begin
     SetBridgeState(False, ASnapshot.Detail);
-    ApplyThinkingControls(ASnapshot);
-    ApplyProviderReasoningControls(ASnapshot);
-    ApplyLsControls(ASnapshot);
     if not AQuiet then
       AppendLog('状态检查失败：' + ASnapshot.Detail);
-  end;
-end;
-
-procedure TMainForm.ApplyThinkingControls(const ASnapshot: TStatusSnapshot);
-var
-  LSupported: Boolean;
-begin
-  LSupported := ASnapshot.Online and ASnapshot.HasProfile and
-    SameText(ASnapshot.Transport, 'gemini-interactions') and
-    (ASnapshot.ThinkingLevel <> '');
-  FUpdatingThinkingUi := True;
-  try
-    FThinkingLocked := ASnapshot.ThinkingLocked;
-    if LSupported then
-    begin
-      FThinkingGroup.Caption := 'Gemini Thinking（下一请求生效）';
-      // The service owns the model capability list; older services retain three tiers.
-      if Pos('xhigh', ASnapshot.ThinkingChoices) > 0 then
-      begin
-        if FThinkingGroup.Items.Count = 3 then
-          FThinkingGroup.Items.Add('极高');
-        FThinkingGroup.Columns := 4;
-      end
-      else
-      begin
-        if FThinkingGroup.Items.Count > 3 then
-          FThinkingGroup.Items.Delete(3);
-        FThinkingGroup.Columns := 3;
-      end;
-      FThinkingLevel := LowerCase(ASnapshot.ThinkingLevel);
-      if SameText(FThinkingLevel, 'low') then
-        FThinkingGroup.ItemIndex := 0
-      else if SameText(FThinkingLevel, 'medium') then
-        FThinkingGroup.ItemIndex := 1
-      else if SameText(FThinkingLevel, 'high') then
-        FThinkingGroup.ItemIndex := 2
-      else if SameText(FThinkingLevel, 'xhigh') and (FThinkingGroup.Items.Count = 4) then
-        FThinkingGroup.ItemIndex := 3
-      else
-        FThinkingGroup.ItemIndex := -1;
-      FThinkingGroup.Enabled := not FBusy and not FThinkingLocked;
-      if FThinkingLocked then
-        FThinkingGroup.Caption := 'Gemini Thinking（配置已锁定）';
-    end
-    else
-    begin
-      FThinkingLevel := '';
-      FThinkingGroup.ItemIndex := -1;
-      FThinkingGroup.Enabled := False;
-      FThinkingGroup.Caption := 'Gemini Thinking（当前模型不支持调档）';
-    end;
-  finally
-    FUpdatingThinkingUi := False;
-  end;
-end;
-
-procedure TMainForm.ApplyProviderReasoningControls(const ASnapshot: TStatusSnapshot);
-var
-  LChoices: TStringList;
-  LVisible: Boolean;
-  LIndex: Integer;
-begin
-  LChoices := TStringList.Create;
-  try
-    LChoices.DelimitedText := ASnapshot.ProviderReasoningChoices;
-    // 支持且 choices 有效时显示四档组；current 缺失（无 runtime 值也没有
-    // profile 静态默认）时不选择任何 radio 并保持禁用，不凭空声称档位。
-    LVisible := ASnapshot.Online and ASnapshot.HasProfile and
-      ASnapshot.ProviderReasoningSupported and (LChoices.Count > 0);
-    FUpdatingProviderReasoningUi := True;
-    try
-      if LVisible then
-      begin
-        FProviderReasoningGroup.Caption := 'Provider Reasoning（下一请求生效）';
-        // 只在 choices 实际变化时重建选项，避免 3 秒轮询反复重建按钮。
-        if FProviderReasoningChoices.CommaText <> LChoices.CommaText then
-        begin
-          FProviderReasoningGroup.Items.Assign(LChoices);
-          FProviderReasoningChoices.Assign(LChoices);
-        end;
-        FProviderReasoningSupported := True;
-        FProviderReasoningCurrent :=
-          LowerCase(ASnapshot.ProviderReasoningCurrent);
-        LIndex := FProviderReasoningChoices.IndexOf(FProviderReasoningCurrent);
-        FProviderReasoningGroup.ItemIndex := LIndex;
-        FProviderReasoningGroup.Visible := True;
-        FProviderReasoningGroup.Enabled := (LIndex >= 0) and not FBusy;
-        // Provider Reasoning 显示在上层时，Gemini 组同时隐藏且禁用，两个
-        // 控件任何时刻都不会同时可操作。
-        FThinkingGroup.Visible := False;
-        FThinkingGroup.Enabled := False;
-      end
-      else
-      begin
-        FProviderReasoningSupported := False;
-        FProviderReasoningCurrent := '';
-        FProviderReasoningChoices.Clear;
-        FProviderReasoningGroup.Items.Clear;
-        FProviderReasoningGroup.ItemIndex := -1;
-        FProviderReasoningGroup.Enabled := False;
-        FProviderReasoningGroup.Visible := False;
-        FThinkingGroup.Visible := not SameText(ASnapshot.Transport, 'antigravity-ls');
-      end;
-    finally
-      FUpdatingProviderReasoningUi := False;
-    end;
-  finally
-    LChoices.Free;
   end;
 end;
 
@@ -1229,6 +989,7 @@ begin
   if FClosing or FProfilesBusy then
     Exit;
   FProfilesBusy := True;
+  UpdateEffortControl;
   if not AQuiet then
     SetBusy(True);
   Inc(FWorkerCount);
@@ -1271,17 +1032,17 @@ begin
               LRow.Proxy := JsonText(LProfile, 'proxy');
               LRow.Active := JsonBool(LProfile, 'active');
               LTransport := JsonText(LProfile, 'transport');
-              if SameText(LTransport, 'antigravity-ls') then
-                LRow.Route := 'LS 自主执行'
-              else if SameText(LTransport, 'gemini-interactions') then
-                LRow.Route := 'Gemini 原生'
-              else if SameText(LTransport, 'gemini') or
-                 JsonBool(LProfile, 'local_gemini') then
-                LRow.Route := 'Gemini 转换'
-              else if SameText(LTransport, 'openai-chat') then
-                LRow.Route := 'OpenAI 转换'
-              else
-                LRow.Route := 'Anthropic 直通';
+              LRow.Route := ProbeTransportName(LTransport);
+              LRow.Effort := JsonText(LProfile, 'reasoning_effort');
+              LRow.EffortLocked := JsonBool(LProfile, 'reasoning_effort_locked');
+              LRow.Protocol := JsonText(LProfile, 'protocol');
+              if LProfile.Values['reasoning_effort_choices'] is TJSONArray then
+              begin
+                var LChoices := TJSONArray(LProfile.Values['reasoning_effort_choices']);
+                SetLength(LRow.EffortChoices, LChoices.Count);
+                for var J := 0 to LChoices.Count - 1 do
+                  LRow.EffortChoices[J] := LChoices.Items[J].Value;
+              end;
               if LRow.Proxy = '' then
                 LRow.Proxy := '(直连)';
               LRows[I] := LRow;
@@ -1303,6 +1064,7 @@ begin
         procedure
         begin
           FProfilesBusy := False;
+          UpdateEffortControl;
           if not AQuiet then
             SetBusy(False);
           if LError <> '' then
@@ -1327,11 +1089,14 @@ var
   I: Integer;
   LItem: TListItem;
   LRow: TProfileRow;
+  LPrevious: string;
 begin
+  if (FProfileList.Selected <> nil) and (FProfileList.Selected.Index < Length(FRows)) then
+    LPrevious := FRows[FProfileList.Selected.Index].FileName;
   FProfileList.Items.BeginUpdate;
   try
     FProfileList.Items.Clear;
-    FProfileFiles.Clear;
+    FRows := ARows;
     for I := 0 to High(ARows) do
     begin
       LRow := ARows[I];
@@ -1349,22 +1114,82 @@ begin
       LItem.SubItems.Add(LRow.Proxy);
       LItem.SubItems.Add(LRow.Route);
       LItem.SubItems.Add(LRow.FileName);
-      FProfileFiles.Add(LRow.FileName);
     end;
+    for I := 0 to High(ARows) do
+      if ARows[I].FileName = LPrevious then
+      begin
+        FProfileList.Items[I].Selected := True;
+        FProfileList.Items[I].Focused := True;
+        Break;
+      end;
   finally
     FProfileList.Items.EndUpdate;
   end;
   AdjustProfileColumns;
+  UpdateEffortControl;
 end;
 
 procedure TMainForm.ListSelectItem(Sender: TObject; Item: TListItem;
   Selected: Boolean);
 begin
+  UpdateEffortControl;
   if Selected and (Item.SubItems.Count >= 4) then
     FStatusBar.Panels[2].Text := '选中：' + Item.SubItems[3];
 end;
 
-procedure TMainForm.SwitchProfileAsync(const AFileName: string);
+procedure TMainForm.UpdateEffortControl;
+var
+  LItem: TListItem;
+  LRow: TProfileRow;
+  I, J, LIndex: Integer;
+  LCaption: string;
+begin
+  LIndex := -1;
+  LRow := Default(TProfileRow);
+  LItem := FProfileList.Selected;
+  if (LItem <> nil) and (LItem.Index >= 0) and (LItem.Index < Length(FRows)) then
+    LRow := FRows[LItem.Index];
+  if LRow.Protocol = 'gemini' then
+    FEffortLabel.Caption := 'Gemini 推理档位'
+  else if LRow.Protocol = 'openai' then
+    FEffortLabel.Caption := 'OpenAI 推理档位'
+  else
+    FEffortLabel.Caption := '推理档位';
+  if FEffortBox.Items.Count <> Length(LRow.EffortChoices) then FEffortBox.Clear;
+  for I := 0 to High(LRow.EffortChoices) do
+  begin
+    LCaption := LRow.EffortChoices[I];
+    for J := Low(EFFORT_VALUES) to High(EFFORT_VALUES) do
+      if LRow.EffortChoices[I] = EFFORT_VALUES[J] then
+      begin
+        LCaption := EFFORT_CAPTIONS[J];
+        Break;
+      end;
+    if I >= FEffortBox.Items.Count then FEffortBox.Items.Add(LCaption)
+    else if FEffortBox.Items[I] <> LCaption then FEffortBox.Items[I] := LCaption;
+    if LRow.EffortChoices[I] = LRow.Effort then LIndex := I;
+  end;
+  FEffortBox.Enabled := (LIndex >= 0) and not LRow.EffortLocked and (FStatusLabel.Tag = 1) and
+    not (FBusy or FProfilesBusy);
+  if not FEffortBox.DroppedDown and (FEffortBox.ItemIndex <> LIndex) then
+    FEffortBox.ItemIndex := LIndex;
+end;
+
+procedure TMainForm.EffortSelected(Sender: TObject);
+var
+  LItem: TListItem;
+  LEffort: string;
+begin
+  LItem := FProfileList.Selected;
+  if (LItem = nil) or (LItem.Index < 0) or (LItem.Index >= Length(FRows)) or
+     (FEffortBox.ItemIndex < 0) then Exit;
+  if FEffortBox.ItemIndex >= Length(FRows[LItem.Index].EffortChoices) then Exit;
+  LEffort := FRows[LItem.Index].EffortChoices[FEffortBox.ItemIndex];
+  if LEffort <> FRows[LItem.Index].Effort then
+    UpdateProfileAsync(FRows[LItem.Index].FileName, LEffort);
+end;
+
+procedure TMainForm.UpdateProfileAsync(const AFileName, AEffort: string);
 begin
   if FClosing or FBusy then
     Exit;
@@ -1385,11 +1210,13 @@ begin
           LRequest := TJSONObject.Create;
           try
             LRequest.AddPair('file', AFileName);
-            LResult := PostJsonWith(
-              LClient,
-              '/admin/active-profile',
-              LRequest.ToJSON
-            );
+            if AEffort = '' then
+              LResult := PostJsonWith(LClient, '/admin/active-profile', LRequest.ToJSON)
+            else
+            begin
+              LRequest.AddPair('effort', AEffort);
+              LResult := PostJsonWith(LClient, '/admin/profiles/reasoning-effort', LRequest.ToJSON);
+            end;
           finally
             LRequest.Free;
           end;
@@ -1407,8 +1234,13 @@ begin
           SetBusy(False);
           if LError <> '' then
           begin
-            AppendLog('切换失败：' + LError);
+            AppendLog('更新配置失败：' + LError);
             MessageDlg(LError, mtError, [mbOK], 0);
+          end
+          else if AEffort <> '' then
+          begin
+            StartProfilesRefresh(True);
+            AppendLog(AFileName + ' 推理档位已保存：' + AEffort + '，下一次请求生效');
           end
           else
           begin
@@ -1419,304 +1251,9 @@ begin
     end).Start;
 end;
 
-procedure TMainForm.ApplyLsControls(const ASnapshot: TStatusSnapshot);
-var
-  Root, Group, Variant: TJSONObject;
-  Groups, Variants: TJSONArray;
-  I, J, Selected: Integer;
-begin
-  FLsPanel.Visible := ASnapshot.Online and SameText(ASnapshot.Transport, 'antigravity-ls');
-  if not FLsPanel.Visible then Exit;
-  FThinkingGroup.Visible := False;
-  FProviderReasoningGroup.Visible := False;
-  if FBusy or FLsModel.DroppedDown or FLsReasoning.DroppedDown then Exit;
-  if (FLastLsControls <> '') and (FLastLsControls = ASnapshot.LsControls) and
-    (FLsCurrentModel = ASnapshot.Model) then Exit;
-  FUpdatingLs := True;
-  Root := TJSONObject.ParseJSONValue(ASnapshot.LsControls) as TJSONObject;
-  FLsModel.Items.BeginUpdate;
-  FLsReasoning.Items.BeginUpdate;
-  try
-    FLsModel.Items.Clear;
-    FLsReasoning.Items.Clear;
-    FLsGroups := '';
-    FLsCurrentModel := ASnapshot.Model;
-    FLsModel.Enabled := False;
-    FLsReasoning.Enabled := False;
-    if (Root = nil) or not (Root.Values['groups'] is TJSONArray) then Exit;
-    Groups := TJSONArray(Root.Values['groups']);
-    FLsGroups := Groups.ToJSON;
-    Selected := -1;
-    for I := 0 to Groups.Count - 1 do
-    begin
-      Group := Groups.Items[I] as TJSONObject;
-      FLsModel.Items.Add(JsonText(Group, 'label'));
-      Variants := Group.Values['variants'] as TJSONArray;
-      for J := 0 to Variants.Count - 1 do
-        if JsonText(Variants.Items[J] as TJSONObject, 'id') = ASnapshot.Model then Selected := I;
-    end;
-    FLsModel.ItemIndex := Selected;
-    FLsModel.Enabled := Groups.Count > 0;
-    if Selected < 0 then Exit;
-    Variants := (Groups.Items[Selected] as TJSONObject).Values['variants'] as TJSONArray;
-    for J := 0 to Variants.Count - 1 do
-    begin
-      Variant := Variants.Items[J] as TJSONObject;
-      FLsReasoning.Items.Add(JsonText(Variant, 'level'));
-      if JsonText(Variant, 'id') = ASnapshot.Model then FLsReasoning.ItemIndex := J;
-    end;
-    FLsReasoning.Enabled := Variants.Count > 1;
-  finally
-    FLastLsControls := ASnapshot.LsControls;
-    FLsReasoning.Items.EndUpdate;
-    FLsModel.Items.EndUpdate;
-    Root.Free;
-    FUpdatingLs := False;
-  end;
-end;
-
-procedure TMainForm.LsModelChange(Sender: TObject);
-var
-  Groups, Variants: TJSONArray;
-  I: Integer;
-  Chosen, Level: string;
-begin
-  if FUpdatingLs or FBusy or (FLsModel.ItemIndex < 0) then Exit;
-  Level := FLsReasoning.Text;
-  Groups := TJSONObject.ParseJSONValue(FLsGroups) as TJSONArray;
-  try
-    Variants := (Groups.Items[FLsModel.ItemIndex] as TJSONObject).Values['variants'] as TJSONArray;
-    Chosen := JsonText(Variants.Items[0] as TJSONObject, 'id');
-    for I := 0 to Variants.Count - 1 do
-      if JsonText(Variants.Items[I] as TJSONObject, 'level') = Level then
-        Chosen := JsonText(Variants.Items[I] as TJSONObject, 'id');
-    SetLsModelAsync(Chosen);
-  finally
-    Groups.Free;
-  end;
-end;
-
-procedure TMainForm.LsReasoningChange(Sender: TObject);
-var
-  Groups, Variants: TJSONArray;
-begin
-  if FUpdatingLs or FBusy or (FLsModel.ItemIndex < 0) or (FLsReasoning.ItemIndex < 0) then Exit;
-  Groups := TJSONObject.ParseJSONValue(FLsGroups) as TJSONArray;
-  try
-    Variants := (Groups.Items[FLsModel.ItemIndex] as TJSONObject).Values['variants'] as TJSONArray;
-    SetLsModelAsync(JsonText(Variants.Items[FLsReasoning.ItemIndex] as TJSONObject, 'id'));
-  finally
-    Groups.Free;
-  end;
-end;
-
-procedure TMainForm.SetLsModelAsync(const AModel: string);
-var
-  Profile, Previous: string;
-begin
-  if FClosing or FBusy or (AModel = FLsCurrentModel) then Exit;
-  Profile := FActiveFile;
-  Previous := FLsCurrentModel;
-  FLastLsControls := ''; // Also rebuild after a rejected model change.
-  SetBusy(True);
-  FLsModel.Enabled := False;
-  FLsReasoning.Enabled := False;
-  Inc(FWorkerCount);
-  TThread.CreateAnonymousThread(
-    procedure
-    var
-      Client: THTTPClient;
-      Request, Response: TJSONObject;
-      ErrorText: string;
-    begin
-      ErrorText := '';
-      try
-        Client := NewHttpClient(ACTION_RESPONSE_TIMEOUT_MS);
-        try
-          Request := TJSONObject.Create;
-          try
-            Request.AddPair('profile', Profile);
-            Request.AddPair('previous_model', Previous);
-            Request.AddPair('model', AModel);
-            Response := PostJsonWith(Client, '/admin/ls/model', Request.ToJSON);
-            Response.Free;
-          finally
-            Request.Free;
-          end;
-        finally
-          Client.Free;
-        end;
-      except
-        on E: Exception do ErrorText := E.Message;
-      end;
-      QueueToMain(
-        procedure
-        begin
-          SetBusy(False);
-          if ErrorText <> '' then AppendLog('LS 模型切换失败：' + ErrorText)
-          else AppendLog('LS 模型已保存：' + AModel + '；请开始新会话');
-          RefreshStatusAsync(True);
-          StartProfilesRefresh(True);
-        end);
-    end).Start;
-end;
-
 procedure TMainForm.RefreshClick(Sender: TObject);
 begin
   StartProfilesRefresh(False);
-end;
-
-procedure TMainForm.SetThinkingLevelAsync(const ALevel: string);
-begin
-  if FClosing or FBusy then
-    Exit;
-  SetBusy(True);
-  Inc(FWorkerCount);
-  TThread.CreateAnonymousThread(
-    procedure
-    var
-      LClient: THTTPClient;
-      LRequest: TJSONObject;
-      LResult: TJSONObject;
-      LAppliedLevel: string;
-      LError: string;
-    begin
-      LAppliedLevel := '';
-      LError := '';
-      try
-        LClient := NewHttpClient(ACTION_RESPONSE_TIMEOUT_MS);
-        try
-          LRequest := TJSONObject.Create;
-          try
-            LRequest.AddPair('level', ALevel);
-            LResult := PostJsonWith(
-              LClient,
-              '/admin/gemini-thinking-level',
-              LRequest.ToJSON
-            );
-          finally
-            LRequest.Free;
-          end;
-          try
-            LAppliedLevel := JsonText(LResult, 'gemini_thinking_level');
-          finally
-            LResult.Free;
-          end;
-        finally
-          LClient.Free;
-        end;
-      except
-        on E: Exception do
-          LError := E.Message;
-      end;
-      QueueToMain(
-        procedure
-        begin
-          SetBusy(False);
-          if LError <> '' then
-          begin
-            AppendLog('Thinking 档位切换失败：' + LError);
-            MessageDlg(LError, mtError, [mbOK], 0);
-          end
-          else
-          begin
-            FThinkingLevel := LAppliedLevel;
-            AppendLog('Gemini Thinking 已切换为：' + LAppliedLevel);
-          end;
-          RefreshStatusAsync(True);
-        end);
-    end).Start;
-end;
-
-procedure TMainForm.ThinkingLevelClick(Sender: TObject);
-var
-  LLevel: string;
-begin
-  if FUpdatingThinkingUi or FBusy or not FThinkingGroup.Enabled then
-    Exit;
-  case FThinkingGroup.ItemIndex of
-    0: LLevel := 'low';
-    1: LLevel := 'medium';
-    2: LLevel := 'high';
-    3: LLevel := 'xhigh';
-  else
-    Exit;
-  end;
-  if SameText(LLevel, FThinkingLevel) then
-    Exit;
-  SetThinkingLevelAsync(LLevel);
-end;
-
-procedure TMainForm.SetProviderReasoningAsync(const ALevel: string);
-begin
-  if FClosing or FBusy then
-    Exit;
-  SetBusy(True);
-  Inc(FWorkerCount);
-  TThread.CreateAnonymousThread(
-    procedure
-    var
-      LClient: THTTPClient;
-      LRequest: TJSONObject;
-      LResult: TJSONObject;
-      LError: string;
-    begin
-      LError := '';
-      try
-        LClient := NewHttpClient(ACTION_RESPONSE_TIMEOUT_MS);
-        try
-          LRequest := TJSONObject.Create;
-          try
-            LRequest.AddPair('level', ALevel);
-            LResult := PostJsonWith(
-              LClient,
-              '/admin/reasoning-effort',
-              LRequest.ToJSON
-            );
-          finally
-            LRequest.Free;
-          end;
-          LResult.Free;
-        finally
-          LClient.Free;
-        end;
-      except
-        on E: Exception do
-          LError := E.Message;
-      end;
-      QueueToMain(
-        procedure
-        begin
-          SetBusy(False);
-          if LError <> '' then
-          begin
-            // 不在本地留下虚假选择：下一次状态刷新恢复服务端真实 current。
-            AppendLog('Provider Reasoning 档位切换失败：' + LError);
-            MessageDlg(LError, mtError, [mbOK], 0);
-          end
-          else
-            AppendLog('Provider Reasoning 已切换为：' + ALevel);
-          RefreshStatusAsync(True);
-        end);
-    end).Start;
-end;
-
-procedure TMainForm.ProviderReasoningClick(Sender: TObject);
-var
-  LLevel: string;
-begin
-  if FUpdatingProviderReasoningUi or FBusy or
-     not FProviderReasoningGroup.Enabled then
-    Exit;
-  // 按当前 choices 数组的 ItemIndex 取实际字符串：Qwen 与 DeepSeek 的
-  // 第三、四项内容不同，不能把索引硬编码成两个模型共用的档位名。
-  if (FProviderReasoningGroup.ItemIndex < 0) or
-     (FProviderReasoningGroup.ItemIndex >= FProviderReasoningChoices.Count) then
-    Exit;
-  LLevel := FProviderReasoningChoices[FProviderReasoningGroup.ItemIndex];
-  if SameText(LLevel, FProviderReasoningCurrent) then
-    Exit;
-  SetProviderReasoningAsync(LLevel);
 end;
 
 procedure TMainForm.SwitchClick(Sender: TObject);
@@ -1727,9 +1264,9 @@ begin
     Exit;
   end;
   if (FProfileList.Selected.Index < 0) or
-     (FProfileList.Selected.Index >= FProfileFiles.Count) then
+     (FProfileList.Selected.Index >= Length(FRows)) then
     Exit;
-  SwitchProfileAsync(FProfileFiles[FProfileList.Selected.Index]);
+  UpdateProfileAsync(FRows[FProfileList.Selected.Index].FileName);
 end;
 
 procedure TMainForm.TestSelectedClick(Sender: TObject);
@@ -1740,9 +1277,9 @@ begin
     Exit;
   end;
   if (FProfileList.Selected.Index < 0) or
-     (FProfileList.Selected.Index >= FProfileFiles.Count) then
+     (FProfileList.Selected.Index >= Length(FRows)) then
     Exit;
-  TestProfileAsync(FProfileFiles[FProfileList.Selected.Index]);
+  TestProfileAsync(FRows[FProfileList.Selected.Index].FileName);
 end;
 
 // 探测失败阶段：探针 API 返回的稳定阶段标识 → 简洁中文标签。
@@ -1766,7 +1303,7 @@ begin
   else if ATransport = 'gemini-interactions' then Result := 'Gemini Interactions'
   else if ATransport = 'openai-chat' then Result := 'OpenAI Chat'
   else if ATransport = 'openai-responses' then Result := 'OpenAI Responses'
-  else if ATransport = 'antigravity-ls' then Result := 'LS 自主执行'
+  else if ATransport = 'openai' then Result := 'OpenAI'
   else if ATransport = 'gemini' then Result := 'Gemini'
   else Result := ATransport;
 end;
@@ -2065,8 +1602,8 @@ begin
   LPos := FProfileList.ScreenToClient(Mouse.CursorPos);
   LItem := FProfileList.GetItemAt(LPos.X, LPos.Y);
   if (LItem <> nil) and (LItem.Index >= 0) and
-     (LItem.Index < FProfileFiles.Count) then
-    SwitchProfileAsync(FProfileFiles[LItem.Index]);
+     (LItem.Index < Length(FRows)) then
+    UpdateProfileAsync(FRows[LItem.Index].FileName);
 end;
 
 function TMainForm.FindBridgeRoot: string;

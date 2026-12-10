@@ -3,13 +3,6 @@
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:18787",
     "ANTHROPIC_AUTH_TOKEN": "INSTALLER_GENERATES_A_RANDOM_LOCAL_TOKEN",
     "ANTHROPIC_API_KEY": "",
-    "ANTHROPIC_MODEL": "bridge-router",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "bridge-router",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "bridge-router",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "bridge-router",
-    "CLAUDE_CODE_SUBAGENT_MODEL": "bridge-router",
-    "CLAUDE_CODE_EFFORT_LEVEL": "max",
-    "CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK": "1",
     "NO_PROXY": "127.0.0.1,localhost"
   }
 }

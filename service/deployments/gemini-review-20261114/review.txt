@@ -1,0 +1,9 @@
+Independent review of the Gemini report supplied as a screenshot, 2026-11-14.
+All four findings accepted after inspecting code and adding regression coverage.
+1. Non-background Gemini 4 streams now use the 15-minute reasoning idle timeout for Hydrogen, Carbon and Argon. Flex and background precedence retained.
+2. Native JSON profile loading sets the model-specific thinking default before parsing explicit capabilities. Hydrogen defaults high; older models retain medium; explicit settings and GUI overrides retain precedence. Removing the universal default was tested and rejected after two legacy regressions.
+3. Background transport recognizes interaction.completed and interaction.requires_action without a status field. Retry budget resets only after a new parsed event; duplicate checkpoints do not reset it. Five consecutive failed/replayed reconnects still stop.
+4. Non-background message_delta retains actual upstream input_tokens. Background context and billed-token separation remains unchanged.
+Five new regression tests. Final full offline tests: 342 main + 4 Computer Host passed, 6 pre-existing opt-in live tests ignored. Strict Clippy passed. No GUI source changes in this review.
+Original sources backed up in .planning/gemini-review-20261114/source-before. Build/test logs in .planning/gemini-review-20261114.
+Deployment verified: installed service/build hashes match, service Running, authenticated health ok, original Hydrogen/medium preference preserved. Live non-background SSE returned HTTP 200 REVIEW_OK, one message_stop, zero errors, final input_tokens=703. GUI executable still matches the previously deployed build. See deployment.json, final-verification.json and live-stream.json.

@@ -1,0 +1,553 @@
+const MAX_MESSAGES_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPSTREAM_SSE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STREAMED_TOOL_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
+const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(super) struct AnthropicTool {
+    pub(super) name: String,
+    pub(super) description: Option<String>,
+    pub(super) input_schema: Value,
+    pub(super) strict: Option<bool>,
+}
+
+pub(super) enum ToolChoiceSpec {
+    Auto,
+    Required,
+    NoneChoice,
+    Function(String),
+}
+
+pub(super) fn anthropic_error(status: StatusCode, error_type: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "type": "error",
+            "error": {
+                "type": error_type,
+                "message": message
+            }
+        })),
+    )
+        .into_response()
+}
+
+pub(super) fn map_upstream_error_status(status: StatusCode, message: &str) -> (StatusCode, &'static str) {
+    match status.as_u16() {
+        401 => return (status, "authentication_error"),
+        403 => return (status, "permission_error"),
+        404 => return (status, "not_found_error"),
+        429 => return (status, "rate_limit_error"),
+        529 => return (status, "overloaded_error"),
+        _ => {}
+    }
+    let lower = message.to_ascii_lowercase();
+    let is_context = [
+        "context length",
+        "context_length",
+        "context window",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    if is_context {
+        let code = if status.is_client_error() {
+            status
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return (code, "invalid_request_error");
+    }
+    if status.is_client_error() {
+        (status, "invalid_request_error")
+    } else {
+        (status, "api_error")
+    }
+}
+
+pub(super) fn safe_error_message(value: &Value) -> String {
+    value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("error").and_then(Value::as_str))
+        .or_else(|| value.pointer("/detail/message").and_then(Value::as_str))
+        .or_else(|| value.get("detail").and_then(Value::as_str))
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Upstream OpenAI error".to_string())
+}
+
+pub(super) fn push_anthropic_event(
+    events: &mut Vec<Event>,
+    event_type: &str,
+    body: Value,
+) -> Result<(), String> {
+    let event = Event::default()
+        .event(event_type)
+        .json_data(body)
+        .map_err(|err| err.to_string())?;
+    events.push(event);
+    Ok(())
+}
+
+pub(super) fn anthropic_stream_error_event(error_type: &str, message: &str) -> Event {
+    Event::default().event("error").data(
+        json!({
+            "type": "error",
+            "error": {
+                "type": error_type,
+                "message": message
+            }
+        })
+        .to_string(),
+    )
+}
+
+pub(super) fn anthropic_token_count_response(input_tokens: usize, source: &'static str) -> Response {
+    let mut response = Json(json!({"input_tokens": input_tokens})).into_response();
+    response.headers_mut().insert(
+        "x-claude-bridge-token-count",
+        HeaderValue::from_static(source),
+    );
+    response
+}
+
+pub(super) fn estimate_anthropic_input_tokens(request: &Value) -> usize {
+    fn add_json_string(value: &str, ascii_bytes: &mut usize, non_ascii_bytes: &mut usize) {
+        *ascii_bytes += 2;
+        for ch in value.chars() {
+            if ch.is_ascii() {
+                *ascii_bytes += match ch {
+                    '"' | '\\' | '\u{0008}' | '\t' | '\n' | '\u{000C}' | '\r' => 2,
+                    '\u{0000}'..='\u{001F}' => 6,
+                    _ => 1,
+                };
+            } else {
+                *non_ascii_bytes += ch.len_utf8();
+            }
+        }
+    }
+    fn visit(value: &Value, ascii_bytes: &mut usize, non_ascii_bytes: &mut usize) {
+        match value {
+            Value::Null => *ascii_bytes += 4,
+            Value::Bool(true) => *ascii_bytes += 4,
+            Value::Bool(false) => *ascii_bytes += 5,
+            Value::Number(n) => *ascii_bytes += n.to_string().len(),
+            Value::String(s) => add_json_string(s, ascii_bytes, non_ascii_bytes),
+            Value::Array(items) => {
+                *ascii_bytes += 2 + items.len().saturating_sub(1);
+                for item in items {
+                    visit(item, ascii_bytes, non_ascii_bytes);
+                }
+            }
+            Value::Object(map) => {
+                *ascii_bytes += 2 + map.len().saturating_sub(1) + map.len();
+                for (k, v) in map {
+                    add_json_string(k, ascii_bytes, non_ascii_bytes);
+                    visit(v, ascii_bytes, non_ascii_bytes);
+                }
+            }
+        }
+    }
+    let (mut ascii_bytes, mut non_ascii_bytes) = (0usize, 0usize);
+    visit(request, &mut ascii_bytes, &mut non_ascii_bytes);
+    (ascii_bytes.div_ceil(4) + non_ascii_bytes.div_ceil(2)).max(1)
+}
+
+pub(super) async fn read_response_bytes_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("Upstream response body exceeds {limit} bytes"));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| format!("Cannot read upstream response body: {err}"))?;
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("Upstream response body exceeds {limit} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(super) fn extract_system_prompt(request: &Value) -> Result<Option<String>, String> {
+    let Some(system) = request.get("system") else {
+        return Ok(None);
+    };
+    match system {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok((!text.is_empty()).then(|| text.clone())),
+        Value::Array(blocks) => {
+            let mut parts = Vec::new();
+            for block in blocks {
+                let obj = block
+                    .as_object()
+                    .ok_or_else(|| "System block must be a JSON object".to_string())?;
+                let kind = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "System block is missing string field 'type'".to_string())?;
+                if kind != "text" {
+                    return Err(format!(
+                        "Unsupported system block type '{kind}'; OpenAI upstreams only support text system prompts"
+                    ));
+                }
+                let text = obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "System text block is missing string field 'text'".to_string())?;
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
+        }
+        _ => Err("Field 'system' must be a string or an array of text blocks".to_string()),
+    }
+}
+
+pub(super) fn extract_tools(request: &Value) -> Result<Vec<AnthropicTool>, String> {
+    let Some(raw) = request.get("tools") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = raw
+        .as_array()
+        .ok_or_else(|| "Field 'tools' must be an array".to_string())?;
+    let mut tools = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "Each entry in 'tools' must be a JSON object".to_string())?;
+        if let Some(kind) = obj.get("type").and_then(Value::as_str) {
+            if kind != "custom" {
+                return Err(format!(
+                    "Unsupported Anthropic tool type '{kind}'; OpenAI Messages adapter only supports custom function tools"
+                ));
+            }
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Tool definition is missing non-empty string field 'name'".to_string())?
+            .to_owned();
+        let description = match obj.get("description") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => return Err(format!("Tool '{name}' field 'description' must be a string")),
+        };
+        let input_schema = obj
+            .get("input_schema")
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| format!("Tool '{name}' is missing JSON object field 'input_schema'"))?;
+        let strict = obj.get("strict").map(|value| {
+            value.as_bool().ok_or_else(|| format!("Tool '{name}' field 'strict' must be a boolean"))
+        }).transpose()?;
+        tools.push(AnthropicTool {
+            strict,
+            name,
+            description,
+            input_schema,
+        });
+    }
+    Ok(tools)
+}
+
+pub(super) fn extract_tool_choice(
+    request: &Value,
+) -> Result<(Option<ToolChoiceSpec>, Option<bool>), String> {
+    let Some(raw) = request.get("tool_choice") else {
+        return Ok((None, None));
+    };
+    if raw.is_null() {
+        return Ok((None, None));
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "Field 'tool_choice' must be a JSON object".to_string())?;
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Field 'tool_choice.type' must be a string".to_string())?;
+    let disable_parallel = match obj.get("disable_parallel_tool_use") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        _ => {
+            return Err(
+                "Field 'tool_choice.disable_parallel_tool_use' must be a boolean".to_string(),
+            )
+        }
+    };
+    let spec = match kind {
+        "auto" => ToolChoiceSpec::Auto,
+        "any" => ToolChoiceSpec::Required,
+        "none" => ToolChoiceSpec::NoneChoice,
+        "tool" => {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "tool_choice of type 'tool' requires a non-empty string 'name'".to_string()
+                })?;
+            ToolChoiceSpec::Function(name.to_owned())
+        }
+        other => {
+            return Err(format!(
+                "Unsupported tool_choice type '{other}'; expected 'auto', 'any', 'none', or 'tool'"
+            ))
+        }
+    };
+    Ok((Some(spec), disable_parallel))
+}
+
+pub(super) fn anthropic_image_to_url(block: &Map<String, Value>) -> Result<String, String> {
+    let source = block
+        .get("source")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Image block is missing object field 'source'".to_string())?;
+    let source_type = source
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Image source is missing string field 'type'".to_string())?;
+    match source_type {
+        "base64" => {
+            let media_type = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Base64 image source is missing non-empty 'media_type'".to_string()
+                })?;
+            let data = source
+                .get("data")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Base64 image source is missing non-empty 'data'".to_string())?;
+            Ok(format!("data:{media_type};base64,{data}"))
+        }
+        "url" => {
+            let url = source
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "URL image source is missing non-empty 'url'".to_string())?;
+            if !(url.starts_with("http://")
+                || url.starts_with("https://")
+                || url.starts_with("data:"))
+            {
+                return Err(format!(
+                    "Unsupported image URL scheme in '{url}'; expected http(s) or data URL"
+                ));
+            }
+            Ok(url.to_owned())
+        }
+        other => Err(format!(
+            "Unsupported image source type '{other}'; expected 'base64' or 'url'"
+        )),
+    }
+}
+
+pub(super) fn validate_unsupported_top_level_fields(
+    request: &Value,
+    is_responses: bool,
+) -> Result<(), String> {
+    if request.get("top_k").is_some_and(|v| !v.is_null()) {
+        return Err("OpenAI upstreams do not support 'top_k'".to_string());
+    }
+    if let Some(thinking) = request.get("thinking").filter(|v| !v.is_null()) {
+        let kind = thinking
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        // Claude Code enables adaptive thinking by default. This requests that
+        // the model decide how to reason; it does not require Claude-signed
+        // thinking blocks. OpenAI uses the selected profile's native reasoning
+        // effort (or its own default), with opaque state retained by Responses.
+        if !matches!(kind, "disabled" | "adaptive") {
+            return Err(format!(
+                "Unsupported Anthropic thinking mode '{kind}' for OpenAI; use 'adaptive' or 'disabled'. Explicit Claude thinking token budgets are not supported"
+            ));
+        }
+        if thinking.get("budget_tokens").is_some_and(|v| !v.is_null()) {
+            return Err("Explicit Claude thinking token budgets are not supported by OpenAI; use adaptive thinking with the provider reasoning effort".into());
+        }
+    }
+    if let Some(stop_sequences) = request.get("stop_sequences").filter(|v| !v.is_null()) {
+        let arr = stop_sequences
+            .as_array()
+            .ok_or_else(|| "Field 'stop_sequences' must be an array of strings".to_string())?;
+        for item in arr {
+            if !item.is_string() {
+                return Err("Every entry in 'stop_sequences' must be a string".to_string());
+            }
+        }
+        if is_responses && !arr.is_empty() {
+            return Err("OpenAI Responses API does not support 'stop_sequences'".to_string());
+        }
+    }
+    if let Some(container) = request.get("container").filter(|v| !v.is_null()) {
+        let _ = container;
+        return Err("Anthropic 'container' parameter has no equivalent on OpenAI Messages adapter".to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn parse_tool_arguments_object(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    let input = if trimmed.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str::<Value>(trimmed)
+            .map_err(|err| format!("Upstream returned invalid tool arguments JSON: {err}"))?
+    };
+    if !input.is_object() {
+        return Err("Upstream tool arguments JSON must be an object".to_string());
+    }
+    Ok(input)
+}
+
+pub(super) fn append_bounded_arguments(target: &mut String, fragment: &str) -> Result<(), String> {
+    if target
+        .len()
+        .checked_add(fragment.len())
+        .is_none_or(|len| len > MAX_STREAMED_TOOL_ARGUMENT_BYTES)
+    {
+        return Err(format!(
+            "Streamed tool arguments exceed {MAX_STREAMED_TOOL_ARGUMENT_BYTES} bytes"
+        ));
+    }
+    target.push_str(fragment);
+    Ok(())
+}
+
+/// Byte-accurate incremental SSE frame decoder.
+///
+/// Buffers raw bytes until `\n` so multi-byte UTF-8 characters split across
+/// arbitrary network chunks are always decoded as complete UTF-8 sequences.
+#[derive(Default)]
+pub(super) struct SseFrameDecoder {
+    line_buf: Vec<u8>,
+    event_name: Option<String>,
+    data_lines: Vec<String>,
+    data_bytes: usize,
+}
+
+pub(super) struct SseFrame {
+    pub(super) event: Option<String>,
+    pub(super) data: String,
+}
+
+impl SseFrameDecoder {
+    pub(super) fn push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<SseFrame>, String> {
+        let mut frames = Vec::new();
+        let mut cursor = 0;
+        while let Some(rel_nl) = bytes[cursor..].iter().position(|b| *b == b'\n') {
+            let nl = cursor + rel_nl;
+            self.extend_line_buf(&bytes[cursor..nl])?;
+            let mut raw_line = std::mem::take(&mut self.line_buf);
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+            let line = String::from_utf8(raw_line)
+                .map_err(|err| format!("Invalid UTF-8 in upstream SSE stream: {err}"))?;
+            self.process_line(&line, &mut frames)?;
+            cursor = nl + 1;
+        }
+        self.extend_line_buf(&bytes[cursor..])?;
+        Ok(frames)
+    }
+
+    pub(super) fn finish(&mut self) -> Result<Vec<SseFrame>, String> {
+        let mut frames = Vec::new();
+        if !self.line_buf.is_empty() {
+            let mut raw_line = std::mem::take(&mut self.line_buf);
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+            let line = String::from_utf8(raw_line)
+                .map_err(|err| format!("Invalid UTF-8 at end of upstream SSE stream: {err}"))?;
+            self.process_line(&line, &mut frames)?;
+        }
+        self.flush(&mut frames);
+        Ok(frames)
+    }
+
+    fn extend_line_buf(&mut self, slice: &[u8]) -> Result<(), String> {
+        if self
+            .line_buf
+            .len()
+            .checked_add(slice.len())
+            .is_none_or(|len| len > MAX_UPSTREAM_SSE_BUFFER_BYTES)
+        {
+            return Err(format!(
+                "Upstream SSE line exceeds {MAX_UPSTREAM_SSE_BUFFER_BYTES} bytes"
+            ));
+        }
+        self.line_buf.extend_from_slice(slice);
+        Ok(())
+    }
+
+    fn process_line(&mut self, line: &str, frames: &mut Vec<SseFrame>) -> Result<(), String> {
+        if line.is_empty() {
+            self.flush(frames);
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            let name = rest.strip_prefix(' ').unwrap_or(rest).trim();
+            self.event_name = (!name.is_empty()).then(|| name.to_owned());
+            return Ok(());
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            let sep = usize::from(!self.data_lines.is_empty());
+            if self
+                .data_bytes
+                .checked_add(sep)
+                .and_then(|n| n.checked_add(data.len()))
+                .is_none_or(|len| len > MAX_UPSTREAM_SSE_BUFFER_BYTES)
+            {
+                return Err(format!(
+                    "Upstream SSE event exceeds {MAX_UPSTREAM_SSE_BUFFER_BYTES} bytes"
+                ));
+            }
+            self.data_bytes += sep + data.len();
+            self.data_lines.push(data.to_owned());
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, frames: &mut Vec<SseFrame>) {
+        if !self.data_lines.is_empty() {
+            frames.push(SseFrame {
+                event: self.event_name.take(),
+                data: std::mem::take(&mut self.data_lines).join("\n"),
+            });
+            self.data_bytes = 0;
+        } else {
+            self.event_name = None;
+        }
+    }
+}

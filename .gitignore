@@ -36,3 +36,37 @@ Thumbs.db
 # Local Claude agent instructions, not part of the repository
 /CLAUDE.md
 
+
+# Local agent workspaces, planning archives, and generated media
+/.codex/
+/.dsh/
+/.planning/
+/.cargo/claude-visible.code-workspace
+/generated-images/
+
+# Runtime state and local service credentials
+/bridge-state.openai.json
+/interaction-continuations.json
+/service/local-auth-token
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Raw local acceptance captures; keep Markdown reports and reusable scripts visible
+/docs/validation/**/*.json
+/docs/validation/**/*.jsonl
+/docs/validation/**/*.txt
+/docs/validation/**/*.sse
+/docs/validation/**/*.png
+/docs/validation/**/*.pdf
+/docs/validation/**/latest
+
+# Local deployment backups and audit output; keep scripts and reports visible
+/service/deployments/**/*.exe
+/service/deployments/**/*.json
+/service/deployments/**/*.xml
+/service/deployments/**/*.txt
+!/service/deployments/**/report.txt
+!/service/deployments/**/review.txt
+/service/audits/**/*.json

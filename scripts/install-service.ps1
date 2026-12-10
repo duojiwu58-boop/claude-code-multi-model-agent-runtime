@@ -111,16 +111,9 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Installing the Windows service requires an elevated PowerShell process.'
 }
 
-if (-not (Test-Path -LiteralPath $ApiKeyProfile -PathType Leaf)) {
-    throw "API key profile does not exist: $ApiKeyProfile"
-}
-$profileText = [System.IO.File]::ReadAllText($ApiKeyProfile)
-$keyMatch = [regex]::Match(
-    $profileText,
-    '(?m)^experimental_bearer_token\s*=\s*"([^"]+)"\s*$'
-)
-if (-not $keyMatch.Success) {
-    throw "API key not found in $ApiKeyProfile"
+$hasGeminiCredential = Test-Path -LiteralPath $ApiKeyProfile -PathType Leaf
+if (-not $hasGeminiCredential -and $PSBoundParameters.ContainsKey('ApiKeyProfile')) {
+    throw "Gemini credential file does not exist: $ApiKeyProfile"
 }
 if (-not (Test-Path -LiteralPath $ClaudeSettingsDir -PathType Container)) {
     throw "Claude settings directory does not exist: $ClaudeSettingsDir"
@@ -316,7 +309,7 @@ $serviceEnvironment = @(
     "GEMINI_BRIDGE_LISTEN=127.0.0.1:$Port"
     "GEMINI_BRIDGE_LOCAL_TOKEN_FILE=$localTokenFile"
     "GEMINI_BRIDGE_PROXY=$ProxyUrl"
-    "GEMINI_BRIDGE_API_KEY_PROFILE=$ApiKeyProfile"
+    if ($hasGeminiCredential) { "GEMINI_BRIDGE_API_KEY_PROFILE=$ApiKeyProfile" }
     "GEMINI_BRIDGE_STATE_FILE=$stateFile"
     "GEMINI_BRIDGE_LOG_DIR=$logDir"
     "GEMINI_BRIDGE_IMAGE_DIR=$imageDir"

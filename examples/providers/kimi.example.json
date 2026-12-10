@@ -4,7 +4,5 @@
   "protocol": "anthropic",
   "base_url": "https://api.moonshot.ai/anthropic",
   "api_key": "<MOONSHOT_API_KEY>",
-  "auth_scheme": "bearer",
-  "context_window": 1048576,
-  "identity": "Kimi K3"
+  "auth_scheme": "bearer"
 }

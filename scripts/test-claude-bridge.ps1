@@ -1,6 +1,6 @@
 param(
     [int]$Port = 18787,
-    [string]$ProfileFile = 'settings - gemini3.6 bridge.json',
+    [string]$ProfileFile,
     [string]$LocalTokenFile
 )
 
@@ -17,18 +17,20 @@ $status = Invoke-RestMethod `
     -Headers $adminHeaders `
     -TimeoutSec 5
 $originalProfile = $status.active_profile.file
+if (-not $ProfileFile) { $ProfileFile = $originalProfile }
 $switchBody = @{
     file = $ProfileFile
 } | ConvertTo-Json
-Invoke-RestMethod `
+$selected = Invoke-RestMethod `
     -Uri "$baseUrl/admin/active-profile" `
     -Method Post `
     -Headers $adminHeaders `
     -ContentType 'application/json' `
     -Body $switchBody `
-    -TimeoutSec 5 | Out-Null
+    -TimeoutSec 5
 
 try {
+if ($selected.active_profile.transport -ne 'anthropic') { throw 'Select an Anthropic protocol profile for this test.' }
 $headers = @{
     Authorization = "Bearer $localAuthToken"
     'Content-Type' = 'application/json'
@@ -45,12 +47,9 @@ $tool = @{
 }
 
 $firstBody = @{
-    model = 'gemini-3.8-flash'
+    model = $selected.active_profile.model
     max_tokens = 512
     stream = $false
-    thinking = @{
-        type = 'adaptive'
-    }
     messages = @(
         @{
             role = 'user'
@@ -77,12 +76,9 @@ if ($null -eq $toolUse) {
 }
 
 $secondBody = @{
-    model = 'gemini-3.8-flash'
+    model = $selected.active_profile.model
     max_tokens = 512
     stream = $true
-    thinking = @{
-        type = 'adaptive'
-    }
     messages = @(
         @{
             role = 'user'

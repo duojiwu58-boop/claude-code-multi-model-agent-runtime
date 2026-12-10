@@ -62,18 +62,14 @@ if ($null -ne $existing) {
     throw "Port 127.0.0.1:$Port is already in use."
 }
 
-$profileText = [System.IO.File]::ReadAllText($ApiKeyProfile)
-$keyMatch = [regex]::Match(
-    $profileText,
-    '(?m)^experimental_bearer_token\s*=\s*"([^"]+)"\s*$'
-)
-if (-not $keyMatch.Success) {
-    throw "API key not found in $ApiKeyProfile"
+if (Test-Path -LiteralPath $ApiKeyProfile -PathType Leaf) {
+    $env:GEMINI_BRIDGE_API_KEY_PROFILE = $ApiKeyProfile
+} elseif ($PSBoundParameters.ContainsKey('ApiKeyProfile')) {
+    throw "Gemini credential file does not exist: $ApiKeyProfile"
 }
 
 $env:GEMINI_BRIDGE_LISTEN = "127.0.0.1:$Port"
 $env:GEMINI_BRIDGE_PROXY = $ProxyUrl
-$env:GEMINI_API_KEY = $keyMatch.Groups[1].Value
 $env:GEMINI_BRIDGE_LOCAL_TOKEN = Get-BridgeLocalAuthToken `
     -ProjectDir $projectDir `
     -TokenFile $LocalTokenFile `

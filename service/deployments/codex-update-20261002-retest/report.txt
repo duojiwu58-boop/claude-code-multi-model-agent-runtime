@@ -1,0 +1,69 @@
+生产桥接器更新及复测 — 2026-10-02
+
+更新成功
+生产服务：ClaudeCodeBridge，http://127.0.0.1:18787。
+部署时间：2026-10-02 13:30:46 +08:00。
+生产文件：C:\Program Files\ClaudeCodeBridge\claude-bridge.exe。
+新 SHA256：331942FA087F309274C43D42948B2B12860113C6CDCD49241B091C5D432EA11D。
+旧 SHA256：0A0BF778208CC1AB80182D322B90BFFE4D04C3259189FD3C35526FB4812E4F64。
+旧程序备份：本目录 claude-bridge.previous.exe。
+服务运行文件、Release 构建文件和部署 hash 已核对一致。
+本轮部署现有工作区代码，未另外修改业务逻辑。
+
+Codex Host 未更新或重启：PID 7708，codex-cli 0.159.2，监听 18788。
+模型配置保持 gpt-6.1-sol / high。此次更新的是桥接器程序，不是 Codex CLI。
+
+验证范围
+完整离线回归：292 passed，0 failed，4 ignored，退出码 0。
+4 个 ignored 是显式登录测试；本轮不把上一轮的登录测试计入新运行数量。
+Release 构建：成功，退出码 0；仅有链接器创建 .lib/.exp 的提示性 warning。
+生产 HTTP 复测：35 个主矩阵探测、9 个重点补测、2 个图片复测，共 46 个请求。
+另读取前后状态及部署核验信息，不计入 46 个功能探测。
+请求字段已采用深复制保存，不存在上一轮工具请求快照的可变引用问题。
+原生 Claude Code UI、真实客户端文件/命令执行不属于本次测试范围。
+
+通过
+- 普通文本、SSE 文本及工具参数增量，完整 message_stop。
+- 顶层 system、历史 developer。
+- 历史 system 指令已恢复正常：要求 ROLE_PRIORITY_OK，实际正确返回该词。
+- 工具历史后追加 system 的 SYSTEM_AFTER_TOOL 前缀正确返回。
+- JSON Schema 对象输出本例、公开推理摘要、直接 base64 蓝色 PNG。
+- tool_choice auto/any/tool 的真实调用及文本结果，none 禁止调用。
+- is_error 工具结果返回 ERROR_HANDLED。
+- 原生文本工具续接及下一用户轮：诊断 native_tool 和 native_user_turn
+  对应相同 session 和 thread_id=01a0fb18-ddf1-7092-b8a0-ac5f5b23d1f7。
+- keep=all 上下文设置接受。
+- 图片工具历史重放、图片改成独立 user 消息均正确回答 Blue。
+
+仍未通过或有明确边界
+- 原生工具图片回调仍未正确识别：HTTP 200，但回答无法判断颜色。
+  不能用 HTTP 200 宣称图片工具结果功能通过；根因仍未确定。
+- max_tokens=1 仍输出全部十个词，stop_reason=end_turn，限制未执行。
+- temperature/top_p/top_k/service_tier 不执行客户端值；thinking.budget_tokens
+  无精确等价映射；cache_control 断点/TTL 不转发。全部 warning 已保留。
+- stop_sequences、container、mcp_servers、主动上下文删除、服务端 web_search、
+  document/audio 内容块返回 400；孤立工具结果也正确返回 400。
+- count_tokens 返回 200，但只是 estimated。
+- GET /v1/models 及模型详情 200，为桥接器模型配置展示。
+- POST /v1/responses 仍走旧 Gemini 路由，gpt-6.1-sol 请求返回上游 404。
+- POST /v1/chat/completions 返回 501。
+- Responses 查询、input_tokens、compact 及 Conversations 返回 No route 404。
+这些 OpenAI HTTP 端点没有因更新而成为 Codex 入口；真实入口仍为 /v1/messages。
+本次通过不代表所有 schema、参数、模型或长时间负载均已验证。
+
+证据
+deployment.json：部署、备份、新旧 hash、进程 ID。
+running-binary.json：实际运行文件及 Codex Host PID。
+offline-tests.log、release-build.log：构建与完整回归。
+production-updated.json：35 个主矩阵请求，外加 2 个状态请求。
+followup-updated.json：9 个重点补测，包含所有重复 warning 头。
+image-recheck-updated.json：2 个图片替代路径实测。
+verified.json：最终服务及 hash 核验。
+对应脚本位于 .planning/codex-api-audit-20261002：
+probe.py、followup.py、image_recheck.py。
+
+官方协议依据（沿用前轮已读取的 Responses、工具调用、流式文档，并复核 App Server）
+https://developers.openai.com/codex/app-server
+https://developers.openai.com/api/docs/guides/migrate-to-responses
+https://developers.openai.com/api/docs/guides/function-calling
+https://developers.openai.com/api/docs/guides/streaming-responses

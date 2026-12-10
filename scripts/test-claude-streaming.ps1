@@ -11,8 +11,10 @@ $localAuthToken = Get-BridgeLocalAuthToken `
     -ProjectDir $projectDir `
     -TokenFile $LocalTokenFile
 
+$status = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/admin/status" -Headers (New-BridgeAuthorizationHeaders -Token $localAuthToken)
+if ($status.active_profile.transport -ne 'anthropic') { throw 'Select an Anthropic protocol profile for this test.' }
 $body = @{
-    model = 'gemini-3.8-flash'
+    model = $status.active_profile.model
     max_tokens = 2048
     stream = $true
     messages = @(

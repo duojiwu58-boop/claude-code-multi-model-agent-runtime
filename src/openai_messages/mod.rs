@@ -15,6 +15,8 @@ include!("continuation.rs");
 
 #[cfg(test)]
 mod continuation_tests;
+#[cfg(test)]
+mod audit_tests;
 
 fn apply_provider_credential(
     builder: reqwest::RequestBuilder,
@@ -173,13 +175,13 @@ async fn handle_create_message(
         }
     };
 
-    let upstream = match apply_provider_credential(profile.client.post(url), profile, key)
+    let send = apply_provider_credential(profile.client.post(url), profile, key)
         .json(&wire)
-        .send()
-        .await
-    {
-        Ok(resp) => resp,
-        Err(err) => {
+        .send();
+    let upstream = match tokio::time::timeout(OPENAI_RESPONSE_TIMEOUT, send).await {
+        Ok(Ok(resp)) => resp,
+        Err(_) => return anthropic_error(StatusCode::GATEWAY_TIMEOUT, "api_error", "OpenAI response headers timed out"),
+        Ok(Err(err)) => {
             let status = if err.is_timeout() {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
@@ -261,7 +263,7 @@ async fn handle_create_message(
         let mut response = Sse::new(build_anthropic_sse_stream(
             upstream,
             initial,
-            StreamTranslator::Responses(translator),
+            StreamTranslator::Responses(Box::new(translator)),
         ))
         .keep_alive(KeepAlive::default())
         .into_response();
@@ -289,7 +291,7 @@ async fn handle_create_message(
 
 enum StreamTranslator {
     Chat(ChatStreamTranslator),
-    Responses(ResponsesStreamTranslator),
+    Responses(Box<ResponsesStreamTranslator>),
 }
 
 impl StreamTranslator {
@@ -329,7 +331,7 @@ fn build_anthropic_sse_stream(
     translator: StreamTranslator,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
     let driver = OpenAiSseDriver {
-        upstream: Box::pin(upstream.bytes_stream()),
+        upstream: Box::pin(upstream_with_idle_timeout(upstream.bytes_stream(), OPENAI_RESPONSE_TIMEOUT)),
         decoder: SseFrameDecoder::default(),
         translator,
         queue: initial_events.into_iter().collect(),

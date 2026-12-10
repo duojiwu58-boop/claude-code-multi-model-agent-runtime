@@ -17,6 +17,9 @@ include!("streaming.rs");
 include!("background.rs");
 include!("tokens.rs");
 
+#[cfg(test)]
+mod audit_tests;
+
 #[derive(serde::Deserialize)]
 #[serde(default)]
 pub(super) struct GeminiOptions {
@@ -150,7 +153,7 @@ async fn count_tokens(profile: &InteractionProfile, request: &Value) -> Response
     match tokio::time::timeout(GEMINI_COUNT_TOKENS_TIMEOUT, result).await {
         Ok(Some(tokens)) => anthropic_token_count_response(tokens, "google-native"),
         _ => anthropic_token_count_response(
-            estimate_anthropic_input_tokens(request),
+            estimate_anthropic_input_tokens(&wire),
             "estimated-fallback",
         ),
     }

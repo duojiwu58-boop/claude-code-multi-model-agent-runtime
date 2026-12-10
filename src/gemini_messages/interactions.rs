@@ -201,7 +201,7 @@ fn remember_interaction_calls_in_memory(
 }
 
 fn remember_interaction_continuation(
-    continuations: &InteractionContinuationState,
+    continuations: &Arc<InteractionContinuationState>,
     profile_file: &str,
     request: &Value,
     interaction_id: &str,
@@ -221,7 +221,7 @@ fn remember_interaction_continuation(
     }));
     let transcript_key =
         interaction_transcript_cache_key(profile_file, request.get("system"), &messages);
-    let snapshot = {
+    {
         let mut cache = write_interaction_continuation_cache(continuations);
         cache.transcripts.shift_remove(&transcript_key);
         cache
@@ -239,8 +239,19 @@ fn remember_interaction_continuation(
             );
         }
         evict_interaction_cache(&mut cache);
-        cache.clone()
-    };
+    }
+    let continuations = Arc::clone(continuations);
+    tokio::task::spawn_blocking(move || persist_latest_interaction_continuations(&continuations));
+}
+
+fn persist_latest_interaction_continuations(continuations: &InteractionContinuationState) {
+    let writer = read_interaction_continuation_cache(continuations)
+        .persistence_writer
+        .clone();
+    let _serial = writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Snapshot only after acquiring the writer lock: an older request can never
+    // overwrite a newer snapshot. Cloning, serialization and disk I/O run off Tokio workers.
+    let snapshot = read_interaction_continuation_cache(continuations).clone();
     persist_interaction_continuation_cache(&snapshot);
 }
 
@@ -2035,10 +2046,10 @@ fn interaction_service_tier(request: &Value, capabilities: &GeminiOptions) -> Op
 }
 
 #[derive(Clone)]
-struct PendingInteractionToolCall {
-    id: String,
-    name: String,
-    input: Value,
+struct PendingInteractionToolCall<'a> {
+    id: &'a str,
+    name: &'a str,
+    input: &'a Value,
 }
 
 struct RepeatedInteractionToolLoop {
@@ -2060,26 +2071,47 @@ fn interaction_request_has_source_navigation_tools(request: &Value) -> bool {
         })
 }
 
-fn canonical_json_value(value: &Value) -> Value {
+fn hash_canonical_json(value: &Value, digest: &mut Sha256) {
+    struct DigestWriter<'a>(&'a mut Sha256);
+    impl std::io::Write for DigestWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     match value {
-        Value::Array(values) => Value::Array(values.iter().map(canonical_json_value).collect()),
+        Value::Array(values) => {
+            digest.update(b"[");
+            for value in values {
+                hash_canonical_json(value, digest);
+                digest.update(b",");
+            }
+            digest.update(b"]");
+        }
         Value::Object(object) => {
             let mut keys = object.keys().collect::<Vec<_>>();
             keys.sort_unstable();
-            let mut canonical = Map::new();
+            digest.update(b"{");
             for key in keys {
-                canonical.insert(key.clone(), canonical_json_value(&object[key]));
+                serde_json::to_writer(DigestWriter(digest), key).expect("digest writes cannot fail");
+                digest.update(b":");
+                hash_canonical_json(&object[key], digest);
+                digest.update(b",");
             }
-            Value::Object(canonical)
+            digest.update(b"}");
         }
-        _ => value.clone(),
+        _ => serde_json::to_writer(DigestWriter(digest), value).expect("digest writes cannot fail"),
     }
 }
 
 fn repeated_interaction_tool_loop(messages: &[Value]) -> Option<RepeatedInteractionToolLoop> {
     let mut pending_calls = Vec::<PendingInteractionToolCall>::new();
-    let mut pending_results = HashMap::<String, (Value, bool)>::new();
-    let mut completed_cycles = Vec::<(Vec<u8>, Vec<String>)>::new();
+    let mut pending_results = HashMap::<&str, (&Value, bool)>::new();
+    let mut completed_cycles = Vec::<([u8; 32], Vec<String>)>::new();
+    let empty_input = json!({});
 
     for message in messages {
         match message.get("role").and_then(Value::as_str) {
@@ -2091,9 +2123,9 @@ fn repeated_interaction_tool_loop(messages: &[Value]) -> Option<RepeatedInteract
                     .filter(|part| part.get("type").and_then(Value::as_str) == Some("tool_use"))
                     .filter_map(|part| {
                         Some(PendingInteractionToolCall {
-                            id: part.get("id")?.as_str()?.to_string(),
-                            name: part.get("name")?.as_str()?.to_string(),
-                            input: part.get("input").cloned().unwrap_or_else(|| json!({})),
+                            id: part.get("id")?.as_str()?,
+                            name: part.get("name")?.as_str()?,
+                            input: part.get("input").unwrap_or(&empty_input),
                         })
                     })
                     .collect::<Vec<_>>();
@@ -2127,8 +2159,8 @@ fn repeated_interaction_tool_loop(messages: &[Value]) -> Option<RepeatedInteract
                     .filter(|part| part.get("type").and_then(Value::as_str) == Some("tool_result"))
                     .filter_map(|part| {
                         Some((
-                            part.get("tool_use_id")?.as_str()?.to_string(),
-                            part.get("content").cloned().unwrap_or(Value::Null),
+                            part.get("tool_use_id")?.as_str()?,
+                            part.get("content").unwrap_or(&Value::Null),
                             part.get("is_error")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
@@ -2156,20 +2188,19 @@ fn repeated_interaction_tool_loop(messages: &[Value]) -> Option<RepeatedInteract
                     .iter()
                     .all(|call| pending_results.contains_key(&call.id))
                 {
-                    let cycle = pending_calls
-                        .iter()
-                        .map(|call| {
-                            let (result, is_error) = &pending_results[&call.id];
-                            json!({
-                                "name": call.name,
-                                "input": canonical_json_value(&call.input),
-                                "result": canonical_json_value(result),
-                                "is_error": is_error
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    let fingerprint = serde_json::to_vec(&cycle).ok()?;
-                    let names = pending_calls.iter().map(|call| call.name.clone()).collect();
+                    let mut digest = Sha256::new();
+                    for call in &pending_calls {
+                        let (result, is_error) = &pending_results[&call.id];
+                        hash_canonical_json(&json!(call.name), &mut digest);
+                        digest.update([0]);
+                        hash_canonical_json(call.input, &mut digest);
+                        digest.update([0]);
+                        hash_canonical_json(result, &mut digest);
+                        digest.update([0]);
+                        digest.update([u8::from(*is_error)]);
+                    }
+                    let fingerprint = digest.finalize().into();
+                    let names = pending_calls.iter().map(|call| call.name.to_string()).collect();
                     completed_cycles.push((fingerprint, names));
                     pending_calls.clear();
                     pending_results.clear();
@@ -2594,6 +2625,21 @@ fn translate_gemini_interactions_request_with_continuation(
             json!(continuation.previous_id),
         );
     }
+    let system = interaction_system_instruction(
+        request, messages, text_tool_history, repeated_tool_loop.is_some(),
+    );
+    if !system.is_empty() {
+        body.insert("system_instruction".to_string(), json!(system));
+    }
+    Ok(Value::Object(body))
+}
+
+fn interaction_system_instruction(
+    request: &Value,
+    messages: &[Value],
+    text_tool_history: bool,
+    repeated_tool_loop: bool,
+) -> String {
     let mut system = value_to_text(request.get("system").unwrap_or(&Value::Null));
     for message in messages
         .iter()
@@ -2620,16 +2666,13 @@ fn translate_gemini_interactions_request_with_continuation(
         }
         system.push_str(INTERACTION_SOURCE_NAVIGATION_COACH_INSTRUCTION);
     }
-    if repeated_tool_loop.is_some() {
+    if repeated_tool_loop {
         if !system.is_empty() {
             system.push_str("\n\n");
         }
         system.push_str(INTERACTION_REPEATED_TOOL_LOOP_INSTRUCTION);
     }
-    if !system.is_empty() {
-        body.insert("system_instruction".to_string(), json!(system));
-    }
-    Ok(Value::Object(body))
+    system
 }
 
 fn interaction_request_has_mixed_tools(request: &Value) -> bool {

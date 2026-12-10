@@ -139,6 +139,7 @@ type
     function LocalAuthTokenPath: string;
     function ReadStateListen(const AStatePath: string): string;
     function ReadServiceStateFilePath: string;
+    function ReadServiceEnvironmentValue(const AName: string): string;
     function RunPowerShellScript(const AScriptPath: string): Cardinal;
   protected
     procedure DoClose(var Action: TCloseAction); override;
@@ -156,8 +157,8 @@ const
   DEFAULT_BRIDGE_URL = 'http://127.0.0.1:18787';
   STATUS_RESPONSE_TIMEOUT_MS = 4000;
   ACTION_RESPONSE_TIMEOUT_MS = 30000;
-  // 桥接器侧探测有 30 秒总超时，客户端再加 50% 余量。
-  PROBE_RESPONSE_TIMEOUT_MS = 45000;
+  // 桥接器侧探测有 60 秒总超时，客户端再留 15 秒余量。
+  PROBE_RESPONSE_TIMEOUT_MS = 75000;
   SCRIPT_PROCESS_TIMEOUT_MS = 5 * 60 * 1000;
   LOG_MAX_LINES = 500;
   EFFORT_VALUES: array[0..4] of string = ('default', 'low', 'medium', 'high', 'xhigh');
@@ -733,6 +734,11 @@ begin
 end;
 
 function TMainForm.ReadServiceStateFilePath: string;
+begin
+  Result := ReadServiceEnvironmentValue('GEMINI_BRIDGE_STATE_FILE');
+end;
+
+function TMainForm.ReadServiceEnvironmentValue(const AName: string): string;
 var
   LKey: HKEY;
   LValueType: DWORD;
@@ -763,8 +769,8 @@ begin
       Exit;
     LText := TEncoding.Unicode.GetString(LBuffer);
     for LPart in LText.Split([#0]) do
-      if LPart.StartsWith('GEMINI_BRIDGE_STATE_FILE=') then
-        Exit(LPart.Substring(Length('GEMINI_BRIDGE_STATE_FILE=')));
+      if LPart.StartsWith(AName + '=', True) then
+        Exit(LPart.Substring(Length(AName) + 1));
   finally
     RegCloseKey(LKey);
   end;
@@ -783,6 +789,12 @@ function TMainForm.LocalAuthTokenPath: string;
 var
   LProgramData: string;
 begin
+  Result := GetEnvironmentVariable('GEMINI_BRIDGE_LOCAL_TOKEN_FILE');
+  if Result <> '' then
+    Exit;
+  Result := ReadServiceEnvironmentValue('GEMINI_BRIDGE_LOCAL_TOKEN_FILE');
+  if Result <> '' then
+    Exit;
   LProgramData := GetEnvironmentVariable('ProgramData');
   if LProgramData = '' then
     raise Exception.Create('无法定位 ProgramData，不能读取桥接器本地认证令牌');
@@ -790,6 +802,10 @@ begin
     TPath.Combine(LProgramData, 'ClaudeCodeBridge'),
     'local-auth-token'
   );
+  if not FileExists(Result) then
+    Result := TPath.Combine(FBridgeRoot, 'service\local-auth-token');
+  if not FileExists(Result) then
+    Result := TPath.Combine(FBridgeRoot, 'target\local-auth-token');
 end;
 
 function TMainForm.ResolveBridgeUrl: string;
@@ -801,13 +817,13 @@ begin
   try
     LStatePath := GetEnvironmentVariable('GEMINI_BRIDGE_STATE_FILE');
     if LStatePath = '' then
+      LStatePath := ReadServiceStateFilePath;
+    if LStatePath = '' then
       LStatePath := FBridgeRoot + '\bridge-state.json';
     LListenUrl := ReadStateListen(LStatePath);
     if (LListenUrl = '') and
        (not SameText(LStatePath, FBridgeRoot + '\bridge-state.json')) then
       Exit;
-    if LListenUrl = '' then
-      LListenUrl := ReadStateListen(ReadServiceStateFilePath);
     if LListenUrl <> '' then
       Result := LListenUrl;
   except

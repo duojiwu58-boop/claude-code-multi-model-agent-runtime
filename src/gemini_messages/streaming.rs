@@ -120,7 +120,7 @@ impl GeminiInteractionsStreamTranslator {
             .or_else(|| event.get("type"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if event.get("error").is_some() || event_type == "error" {
+        if event.get("error").is_some_and(|error| !error.is_null()) || event_type == "error" {
             return Err(safe_error_message(&event));
         }
         if let Some(usage) = event.pointer("/metadata/total_usage") {
@@ -402,22 +402,9 @@ impl GeminiInteractionsStreamTranslator {
                         step.get("content").unwrap_or(&Value::Null),
                     );
                 }
-                InteractionStreamingBlock::Tool { arguments, .. } => {
-                    if !arguments.is_empty() {
-                        push_anthropic_event(
-                            &mut events,
-                            "content_block_delta",
-                            json!({
-                                "type": "content_block_delta",
-                                "index": active.anthropic_index,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": arguments
-                                }
-                            }),
-                        )?;
-                    }
-                }
+                // Tool batches are deferred until completion. Emit the validated
+                // arguments in stop_step so repairs also reach the client.
+                InteractionStreamingBlock::Tool { .. } => {}
             }
         }
         Ok(events)
@@ -517,18 +504,6 @@ impl GeminiInteractionsStreamTranslator {
                         .and_then(Value::as_str)
                     {
                         append_streamed_tool_arguments(arguments, value)?;
-                        if active.anthropic_index == usize::MAX {
-                            return Ok(events);
-                        }
-                        push_anthropic_event(
-                            &mut events,
-                            "content_block_delta",
-                            json!({
-                                "type": "content_block_delta",
-                                "index": active.anthropic_index,
-                                "delta": {"type": "input_json_delta", "partial_json": value}
-                            }),
-                        )?;
                     }
                 }
             }
@@ -628,7 +603,6 @@ impl GeminiInteractionsStreamTranslator {
                 name,
                 mut arguments,
             } => {
-                let stop_only_arguments = arguments.is_empty();
                 if arguments.is_empty() {
                     let inline_arguments = match event.pointer("/step/arguments") {
                         Some(Value::String(value)) => value.clone(),
@@ -648,7 +622,7 @@ impl GeminiInteractionsStreamTranslator {
                     }));
                     return Ok(Vec::new());
                 }
-                if stop_only_arguments && !arguments.is_empty() {
+                {
                     push_anthropic_event(
                         &mut events,
                         "content_block_delta",

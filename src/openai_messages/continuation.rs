@@ -413,7 +413,8 @@ impl ResponsesReplay {
         }
         if event_type == "response.completed" {
             let mut response = event.get("response").cloned().unwrap_or(json!({}));
-            if response.get("output").is_none()
+            if (response.get("output").is_none()
+                || response.get("output").and_then(Value::as_array).is_some_and(Vec::is_empty))
                 && !self.done_items.is_empty()
                 && self.seen_indices.iter().eq(self.done_items.keys())
                 && self.done_items.keys().copied().eq(0..self.done_items.len())

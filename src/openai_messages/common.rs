@@ -3,6 +3,7 @@ const MAX_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPSTREAM_SSE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAMED_TOOL_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
 const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(20);
+const OPENAI_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 pub(super) struct AnthropicTool {
     pub(super) name: String,
@@ -169,7 +170,7 @@ pub(super) async fn read_response_bytes_limited(
         return Err(format!("Upstream response body exceeds {limit} bytes"));
     }
     let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
+    let mut stream = Box::pin(upstream_with_idle_timeout(response.bytes_stream(), OPENAI_RESPONSE_TIMEOUT));
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|err| format!("Cannot read upstream response body: {err}"))?;
         if body.len().saturating_add(chunk.len()) > limit {

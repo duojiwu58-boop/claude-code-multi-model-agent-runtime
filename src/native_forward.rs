@@ -1,4 +1,25 @@
 const OPENAI_WS_AUTH_SUBPROTOCOL_PREFIX: &str = "openai-insecure-api-key.";
+const NATIVE_HEADER_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const NATIVE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn upstream_with_idle_timeout<S, T, E>(upstream: S, idle: Duration)
+    -> impl futures_util::Stream<Item = Result<T, std::io::Error>>
+where
+    S: futures_util::Stream<Item = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+    futures_util::stream::unfold((Box::pin(upstream), false), move |(mut upstream, ended)| async move {
+        if ended { return None; }
+        match tokio::time::timeout(idle, upstream.next()).await {
+            Ok(Some(Ok(chunk))) => Some((Ok(chunk), (upstream, false))),
+            Ok(Some(Err(error))) => Some((Err(std::io::Error::other(error.to_string())), (upstream, true))),
+            Ok(None) => None,
+            Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut,
+                "Upstream stream idle timeout")), (upstream, true))),
+        }
+    })
+}
 
 fn is_gemini_model_action(segment: &str) -> bool {
     segment.rsplit_once(':').is_some_and(|(model, action)| {
@@ -319,6 +340,7 @@ fn forward_url(profile: &ProviderProfile, uri: &Uri) -> Result<Url, &'static str
         url.set_path(&full);
     } else {
         let full = match profile.protocol {
+            Protocol::OpenAi if base_path.is_empty() => format!("{base_path}{path}"),
             Protocol::OpenAi => format!("{base_path}/{method_path}"),
             Protocol::Anthropic if base_path.ends_with("/v1") => {
                 format!("{base_path}/{method_path}")
@@ -461,9 +483,11 @@ async fn forward_native(profile: &ProviderProfile, state: &AppState, mut req: Re
     {
         builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
-    let upstream = match builder.send().await {
-        Ok(r) => r,
-        Err(e) => {
+    let upstream = match tokio::time::timeout(NATIVE_HEADER_TIMEOUT, builder.send()).await {
+        Ok(Ok(r)) => r,
+        Err(_) => return relay_error(profile.protocol, StatusCode::GATEWAY_TIMEOUT,
+            "Native upstream response headers timed out"),
+        Ok(Err(e)) => {
             return relay_error(
                 profile.protocol,
                 if e.is_timeout() {
@@ -517,7 +541,8 @@ async fn forward_native(profile: &ProviderProfile, state: &AppState, mut req: Re
         });
         Response::new(Body::empty())
     } else {
-        Response::new(Body::from_stream(upstream.bytes_stream()))
+        Response::new(Body::from_stream(upstream_with_idle_timeout(
+            upstream.bytes_stream(), NATIVE_STREAM_IDLE_TIMEOUT)))
     };
     *response.status_mut() = status;
     *response.headers_mut() = headers;

@@ -74,6 +74,7 @@ struct AppState {
     providers_dir: PathBuf,
     bridge_state_path: PathBuf,
     listen: SocketAddr,
+    // Startup environment fallback; reload reads the current persisted override.
     gemini_proxy: Option<String>,
     admin_state_lock: tokio::sync::Mutex<()>,
 }

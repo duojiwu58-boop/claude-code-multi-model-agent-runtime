@@ -306,6 +306,7 @@ fn translate_assistant_message_for_responses(
                             message_parts.push(json!({"type": "output_text", "text": text}));
                         }
                     }
+                    "thinking" | "redacted_thinking" => {}
                     "tool_use" => {
                         let call_id = obj
                             .get("id")
@@ -346,6 +347,9 @@ fn translate_assistant_message_for_responses(
                 }
             }
             if message_parts.is_empty() && function_calls.is_empty() {
+                if blocks.iter().any(|block| matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
+                    return Ok(());
+                }
                 return Err("Assistant message contains no supported content blocks".to_string());
             }
             if !message_parts.is_empty() {
@@ -530,6 +534,7 @@ pub(super) fn translate_responses_response(
 struct OpenResponsesTextBlock {
     anthropic_index: usize,
     closed: bool,
+    text: String,
 }
 
 struct OpenResponsesToolBlock {
@@ -561,7 +566,8 @@ impl OpenResponsesToolBlock {
         if self.closed {
             return Ok(());
         }
-        parse_tool_arguments_object(&self.accumulated_args)?;
+        // Validate at the terminal response event, which distinguishes a malformed
+        // completed call from a call truncated by max_output_tokens.
         if !self.emitted_delta {
             push_anthropic_event(events, "content_block_delta", json!({
                 "type": "content_block_delta", "index": self.anthropic_index,
@@ -677,23 +683,18 @@ impl ResponsesStreamTranslator {
                 if let Some(part) = event.get("part") {
                     match part.get("type").and_then(Value::as_str) {
                         Some("output_text" | "text") => {
-                            let idx = self.ensure_text_block(output_index, content_index, &mut events)?;
+                            self.ensure_text_block(output_index, content_index, &mut events)?;
                             if let Some(text) =
                                 part.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
                             {
-                                push_anthropic_event(
-                                    &mut events,
-                                    "content_block_delta",
-                                    json!({
-                                        "type": "content_block_delta",
-                                        "index": idx,
-                                        "delta": {"type": "text_delta", "text": text}
-                                    }),
-                                )?;
+                                self.append_text(output_index, content_index, text, &mut events)?;
                             }
                         }
                         Some("refusal") => {
                             self.saw_refusal = true;
+                            if let Some(text) = part.get("refusal").and_then(Value::as_str) {
+                                self.append_text(output_index, content_index, text, &mut events)?;
+                            }
                         }
                         _ => {}
                     }
@@ -716,19 +717,12 @@ impl ResponsesStreamTranslator {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    let idx = self.ensure_text_block(output_index, content_index, &mut events)?;
-                    push_anthropic_event(
-                        &mut events,
-                        "content_block_delta",
-                        json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": {"type": "text_delta", "text": delta}
-                        }),
-                    )?;
+                    self.append_text(output_index, content_index, delta, &mut events)?;
                 }
             }
             "response.output_text.done" | "response.refusal.done" | "response.content_part.done" => {
+                self.saw_refusal |= event_type == "response.refusal.done"
+                    || event.pointer("/part/type").and_then(Value::as_str) == Some("refusal");
                 let output_index = event
                     .get("output_index")
                     .and_then(Value::as_u64)
@@ -739,6 +733,19 @@ impl ResponsesStreamTranslator {
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(0);
+                let final_text = event.get("text").or_else(|| event.get("refusal"))
+                    .or_else(|| event.pointer("/part/text"))
+                    .or_else(|| event.pointer("/part/refusal"))
+                    .and_then(Value::as_str);
+                if let Some(text) = final_text {
+                    let previous = self.text_blocks.get(&(output_index, content_index))
+                        .map(|block| block.text.as_str()).unwrap_or("");
+                    let suffix = text.strip_prefix(previous)
+                        .ok_or("Final text disagrees with previously streamed text")?;
+                    if !suffix.is_empty() {
+                        self.append_text(output_index, content_index, suffix, &mut events)?;
+                    }
+                }
                 if let Some(block) = self.text_blocks.get_mut(&(output_index, content_index)) {
                     if !block.closed {
                         push_anthropic_event(
@@ -762,6 +769,9 @@ impl ResponsesStreamTranslator {
                             "Received function_call_arguments.delta for unknown output_index {output_index}"
                         )
                     })?;
+                    if block.closed {
+                        return Err("Tool arguments changed after the call ended".into());
+                    }
                     append_bounded_arguments(&mut block.accumulated_args, delta)?;
                     block.emitted_delta = true;
                     push_anthropic_event(
@@ -817,7 +827,7 @@ impl ResponsesStreamTranslator {
                 if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object()) {
                     self.usage = Some(usage.clone());
                 }
-                self.close_all_open_blocks(&mut events)?;
+                self.close_all_open_blocks(&mut events, false)?;
                 let stop_reason = if self.has_tool_use {
                     "tool_use"
                 } else if self.saw_refusal {
@@ -836,11 +846,11 @@ impl ResponsesStreamTranslator {
                     .and_then(Value::as_str);
                 match reason {
                     Some("max_output_tokens") => {
-                        self.close_all_open_blocks(&mut events)?;
+                        self.close_all_open_blocks(&mut events, true)?;
                         self.emit_terminal_stop("max_tokens", &mut events)?;
                     }
                     Some("content_filter") => {
-                        self.close_all_open_blocks(&mut events)?;
+                        self.close_all_open_blocks(&mut events, false)?;
                         self.emit_terminal_stop("refusal", &mut events)?;
                     }
                     other => {
@@ -883,6 +893,9 @@ impl ResponsesStreamTranslator {
         events: &mut Vec<Event>,
     ) -> Result<usize, String> {
         if let Some(block) = self.text_blocks.get(&(output_index, content_index)) {
+            if block.closed {
+                return Err("Text changed after the content block ended".into());
+            }
             return Ok(block.anthropic_index);
         }
         let idx = self.next_content_index;
@@ -892,6 +905,7 @@ impl ResponsesStreamTranslator {
             OpenResponsesTextBlock {
                 anthropic_index: idx,
                 closed: false,
+                text: String::new(),
             },
         );
         push_anthropic_event(
@@ -904,6 +918,25 @@ impl ResponsesStreamTranslator {
             }),
         )?;
         Ok(idx)
+    }
+
+    fn append_text(
+        &mut self,
+        output_index: usize,
+        content_index: usize,
+        text: &str,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let idx = self.ensure_text_block(output_index, content_index, events)?;
+        self.text_blocks.get_mut(&(output_index, content_index))
+            .unwrap().text.push_str(text);
+        push_anthropic_event(events, "content_block_delta", json!({
+            "type": "content_block_delta", "index": idx,
+            "delta": {"type": "text_delta", "text": text}
+        }))
     }
 
     fn open_tool_block(
@@ -1009,7 +1042,7 @@ impl ResponsesStreamTranslator {
         Err("Upstream function_call_arguments event references an unknown tool call item".to_string())
     }
 
-    fn close_all_open_blocks(&mut self, events: &mut Vec<Event>) -> Result<(), String> {
+    fn close_all_open_blocks(&mut self, events: &mut Vec<Event>, truncated: bool) -> Result<(), String> {
         let mut to_close: Vec<usize> = Vec::new();
         for block in self.text_blocks.values_mut() {
             if !block.closed {
@@ -1018,7 +1051,9 @@ impl ResponsesStreamTranslator {
             }
         }
         for block in self.tool_blocks.values_mut() {
-            parse_tool_arguments_object(&block.accumulated_args)?;
+            if !truncated {
+                parse_tool_arguments_object(&block.accumulated_args)?;
+            }
             if !block.closed {
                 if !block.emitted_delta {
                     push_anthropic_event(

@@ -94,11 +94,11 @@ where
                 .map_err(|_| env::VarError::NotPresent)
         })
         .map_err(|_| "Cannot resolve bridge state file path".to_string())?;
-    let gemini_proxy = load_persisted_gemini_proxy(&bridge_state_path).unwrap_or_else(|| {
-        env::var("GEMINI_BRIDGE_PROXY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
+    let fallback_gemini_proxy = env::var("GEMINI_BRIDGE_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let gemini_proxy = load_persisted_gemini_proxy(&bridge_state_path)
+        .unwrap_or_else(|| fallback_gemini_proxy.clone());
     let mut profiles = load_profiles(
         &providers_dir,
         &settings_dir,
@@ -119,7 +119,7 @@ where
         providers_dir,
         bridge_state_path,
         listen: address,
-        gemini_proxy,
+        gemini_proxy: fallback_gemini_proxy,
         shutdown_tx,
         admin_state_lock: Default::default(),
     });

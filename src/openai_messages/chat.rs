@@ -184,6 +184,9 @@ fn translate_user_message_for_chat(
             }
 
             // Emit tool messages first so they immediately follow the prior assistant tool_calls.
+            if user_parts.is_empty() && tool_messages.is_empty() {
+                return Err("User message contains no content blocks".to_string());
+            }
             out_messages.extend(tool_messages);
             if !user_parts.is_empty() {
                 if !has_image && user_parts.len() == 1 {
@@ -192,8 +195,6 @@ fn translate_user_message_for_chat(
                 } else {
                     out_messages.push(json!({"role": "user", "content": user_parts}));
                 }
-            } else if out_messages.last().and_then(|m| m["role"].as_str()) != Some("tool") {
-                return Err("User message contains no content blocks".to_string());
             }
             Ok(())
         }
@@ -282,6 +283,7 @@ fn translate_assistant_message_for_chat(
                             text_parts.push(text);
                         }
                     }
+                    "thinking" | "redacted_thinking" => {}
                     "tool_use" => {
                         let id = obj
                             .get("id")
@@ -324,6 +326,9 @@ fn translate_assistant_message_for_chat(
                 }
             }
             if text_parts.is_empty() && tool_calls.is_empty() {
+                if blocks.iter().any(|block| matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
+                    return Ok(());
+                }
                 return Err("Assistant message contains no supported content blocks".to_string());
             }
             let mut msg = Map::new();
@@ -716,8 +721,7 @@ impl ChatStreamTranslator {
                         } else if !arg_fragment.is_empty() {
                             append_bounded_arguments(&mut entry.pending_args, arg_fragment)?;
                         }
-                    } else if !arg_fragment.is_empty() {
-                        let anthropic_index = entry.anthropic_index.unwrap();
+                    } else if let Some(anthropic_index) = entry.anthropic_index.filter(|_| !arg_fragment.is_empty()) {
                         entry.emitted_delta = true;
                         push_anthropic_event(
                             &mut events,

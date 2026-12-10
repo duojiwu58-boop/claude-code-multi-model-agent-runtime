@@ -1,6 +1,84 @@
 use super::*;
 use axum::http::HeaderValue;
 
+#[tokio::test]
+async fn upstream_idle_timeout_ends_stalls_and_preserves_available_chunks() {
+    use futures_util::StreamExt;
+    let source = futures_util::stream::iter([Ok::<_, std::io::Error>("first")])
+        .chain(futures_util::stream::pending());
+    let mut stream = Box::pin(upstream_with_idle_timeout(source, Duration::from_millis(10)));
+    assert_eq!(stream.next().await.unwrap().unwrap(), "first");
+    assert_eq!(stream.next().await.unwrap().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(stream.next().await.is_none());
+    let source = futures_util::stream::iter([Ok::<_, std::io::Error>("one"), Ok("two")]);
+    let chunks: Vec<_> = upstream_with_idle_timeout(source, Duration::from_secs(1)).collect().await;
+    assert_eq!(chunks.into_iter().collect::<Result<Vec<_>, _>>().unwrap(), ["one", "two"]);
+}
+
+pub(crate) async fn sse_values(events: Vec<axum::response::sse::Event>) -> Vec<Value> {
+    let stream = futures_util::stream::iter(events.into_iter().map(Ok::<_, std::convert::Infallible>));
+    let response = axum::response::sse::Sse::new(stream).into_response();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    std::str::from_utf8(&bytes).unwrap().lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn reload_refreshes_proxy_and_keeps_routing_when_a_profile_is_invalid() {
+    let directory = env::temp_dir().join(format!("bridge-reload-test-{}", Uuid::new_v4()));
+    let providers = directory.join("providers");
+    let settings = directory.join("settings");
+    fs::create_dir_all(&providers).unwrap();
+    fs::create_dir(&settings).unwrap();
+    fs::write(providers.join("gemini.json"), json!({"protocol":"gemini-interactions",
+        "model":"gemini-4", "base_url":"https://example.test/v1beta", "api_key":"test"}).to_string()).unwrap();
+    let state_path = directory.join("state.json");
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(AppState {
+        openai_continuations: Default::default(), gemini_continuations: Default::default(),
+        routing: RwLock::new(ProviderRoutingState { profiles:vec![], active_file:String::new() }),
+        shutdown_tx, local_auth_token:"test".into(), fallback_api_key:None,
+        settings_dir:settings.clone(), providers_dir:providers.clone(), bridge_state_path:state_path.clone(),
+        listen:"127.0.0.1:18787".parse().unwrap(), gemini_proxy:Some("http://127.0.0.1:1080".into()),
+        admin_state_lock:Default::default(),
+    });
+    for (saved, expected) in [
+        (json!({"gemini_proxy":"http://127.0.0.1:1081"}), Some("http://127.0.0.1:1081")),
+        (json!({"gemini_proxy":null}), None),
+        (json!({}), Some("http://127.0.0.1:1080")),
+    ] {
+        fs::write(&state_path, saved.to_string()).unwrap();
+        assert_eq!(admin_reload_profiles(State(state.clone())).await.status(), StatusCode::OK);
+        assert_eq!(active_provider_profile(&state).unwrap().proxy_url.as_deref(), expected);
+    }
+    fs::write(providers.join("broken.json"), "invalid JSON").unwrap();
+    assert_eq!(admin_reload_profiles(State(state.clone())).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(active_provider_profile(&state).unwrap().file_name, "gemini.json");
+    for path in [providers.join("gemini.json"), providers.join("broken.json"), state_path] {
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(providers).unwrap();
+    fs::remove_dir(settings).unwrap();
+    fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn openai_root_urls_and_mixed_case_auth_are_supported() {
+    for (base, expected) in [
+        ("https://example.test", "/v1/responses"),
+        ("https://example.test/v1", "/v1/responses"),
+        ("https://example.test/gateway/v2", "/gateway/v2/responses"),
+    ] {
+        let config = json!({"protocol":"openai-responses", "base_url":base,
+            "model":"demo", "api_key":"test", "auth_scheme":"Bearer"});
+        let profile = parse_profile("test.json".into(), config.as_object().unwrap(),
+            "127.0.0.1:18787".parse().unwrap(), None).unwrap().unwrap();
+        assert_eq!(profile.credential_header, "authorization");
+        assert_eq!(forward_url(&profile, &"/v1/responses".parse().unwrap()).unwrap().path(), expected);
+    }
+}
+
 #[test]
 fn openai_messages_preserves_refusals_and_incomplete_results() {
     let chat = |msg: Value, reason: &str| {

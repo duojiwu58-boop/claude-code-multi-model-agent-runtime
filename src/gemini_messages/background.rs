@@ -187,7 +187,8 @@ struct GeminiResumableStream {
     pending: VecDeque<String>,
     guard: GeminiBackgroundGuard,
     cursor: Option<String>,
-    seen: IndexMap<String, ()>,
+    seen: HashSet<String>,
+    seen_order: VecDeque<String>,
     uncheckpointed: bool,
     retries: usize,
     deadline: Instant,
@@ -212,7 +213,8 @@ fn resumable_gemini_background_stream(
             terminal: false,
         },
         cursor: None,
-        seen: IndexMap::new(),
+        seen: HashSet::new(),
+        seen_order: VecDeque::new(),
         uncheckpointed: false,
         retries: 0,
         deadline: Instant::now() + GEMINI_BACKGROUND_LIFETIME,
@@ -264,12 +266,14 @@ fn resumable_gemini_background_stream(
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
                 {
-                    if state.seen.contains_key(id) {
+                    if !state.seen.insert(id.to_string()) {
                         continue;
                     }
-                    state.seen.insert(id.to_string(), ());
+                    state.seen_order.push_back(id.to_string());
                     if state.seen.len() > 8192 {
-                        state.seen.shift_remove_index(0);
+                        if let Some(oldest) = state.seen_order.pop_front() {
+                            state.seen.remove(&oldest);
+                        }
                     }
                     state.cursor = Some(id.to_string());
                     state.uncheckpointed = false;

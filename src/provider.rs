@@ -71,8 +71,7 @@ fn redact_url_credentials(value: &str) -> String {
 fn build_provider_client(file_name: &str, proxy_url: Option<&str>) -> Result<Client, String> {
     let mut client_builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-        .read_timeout(Duration::from_secs(120));
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT);
     if let Some(proxy_url) = proxy_url {
         client_builder = client_builder.proxy(
             Proxy::all(proxy_url)
@@ -354,7 +353,8 @@ fn parse_profile(
     if credential.is_none() && !managed_key {
         return Err("Missing API credential".into());
     }
-    let scheme = profile_string(config, &["auth_scheme", "authScheme"]);
+    let scheme = profile_string(config, &["auth_scheme", "authScheme"])
+        .map(|scheme| scheme.to_ascii_lowercase());
     let credential_header = match (scheme.as_deref(), protocol) {
         (Some("bearer"), _) | (None, Protocol::OpenAi) => "authorization",
         (Some("x-goog-api-key" | "x-api-key") | None, Protocol::Gemini) => "x-goog-api-key",

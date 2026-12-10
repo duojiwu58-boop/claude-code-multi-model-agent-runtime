@@ -142,13 +142,17 @@ async fn admin_set_active_profile(
 async fn admin_reload_profiles(State(state): State<Arc<AppState>>) -> Response {
     let _transition = state.admin_state_lock.lock().await;
     let loader = state.clone();
-    let mut profiles = match tokio::task::spawn_blocking(move || {
-        load_profiles(
+    let (profiles, active_file) = match tokio::task::spawn_blocking(move || {
+        let proxy = load_persisted_gemini_proxy(&loader.bridge_state_path)
+            .unwrap_or_else(|| loader.gemini_proxy.clone());
+        let mut profiles = load_profiles(
             &loader.providers_dir,
             &loader.settings_dir,
             loader.listen,
-            loader.gemini_proxy.as_deref(),
-        )
+            proxy.as_deref(),
+        )?;
+        let active_file = restore_profile_settings(&mut profiles, &loader.bridge_state_path);
+        Ok::<_, String>((profiles, active_file))
     })
     .await
     {
@@ -156,7 +160,6 @@ async fn admin_reload_profiles(State(state): State<Arc<AppState>>) -> Response {
         Ok(Err(e)) => return (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let active_file = restore_profile_settings(&mut profiles, &state.bridge_state_path);
     if let Err(e) = persist_selection(&state, &active_file).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))).into_response();
     }

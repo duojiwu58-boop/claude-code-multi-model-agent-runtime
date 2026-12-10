@@ -33,7 +33,8 @@ if ([string]::IsNullOrWhiteSpace($picturesDir)) {
     $picturesDir = Join-Path (Split-Path -Parent $ClaudeSettingsDir) 'Pictures'
 }
 $imageDir = Join-Path $picturesDir 'ClaudeCodeBridge'
-$stateFile = Join-Path $projectDir 'bridge-state.json'
+$stateDir = Join-Path $serviceDir 'state'
+$stateFile = Join-Path $stateDir 'bridge-state.json'
 $legacyPidFile = Join-Path $projectDir 'target\bridge.pid'
 $registryPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName"
 . (Join-Path $PSScriptRoot 'local-auth.ps1')
@@ -305,6 +306,18 @@ if (-not $serviceSddl.Contains(";;;$currentUserSid)")) {
     }
 }
 
+# Keep atomically replaced state in a dedicated writable directory. Preserve
+# existing state when upgrading an installation that used the repository root.
+New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+foreach ($stateName in @('bridge-state.json', 'interaction-continuations.json')) {
+    $oldState = Join-Path $projectDir $stateName
+    $newState = Join-Path $stateDir $stateName
+    if ((Test-Path -LiteralPath $oldState -PathType Leaf) -and
+        -not (Test-Path -LiteralPath $newState)) {
+        Copy-Item -LiteralPath $oldState -Destination $newState
+    }
+}
+
 $serviceEnvironment = @(
     "GEMINI_BRIDGE_LISTEN=127.0.0.1:$Port"
     "GEMINI_BRIDGE_LOCAL_TOKEN_FILE=$localTokenFile"
@@ -361,7 +374,7 @@ Grant-ServicePathAccess `
     -Path $localTokenFile `
     -Rights ([Security.AccessControl.FileSystemRights]::Read)
 Grant-ServicePathAccess `
-    -Path $stateFile `
+    -Path $stateDir `
     -Rights ([Security.AccessControl.FileSystemRights]::Modify)
 
 Start-Service -Name $serviceName

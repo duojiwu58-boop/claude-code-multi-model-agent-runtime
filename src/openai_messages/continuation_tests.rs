@@ -389,7 +389,7 @@ fn frame(event: Value) -> SseFrame {
 fn stream_records_complete_items_only_after_successful_terminal_event() {
     let p = profile();
     let first = request();
-    for finish in ["completed", "failed", "eof", "cancelled"] {
+    for finish in ["completed", "completed_empty", "failed", "eof", "cancelled"] {
         let cache = Default::default();
         let mut translator = ResponsesStreamTranslator::new(p.model.clone());
         translator.replay = Some(prepare(&p, &first, &cache));
@@ -407,10 +407,12 @@ fn stream_records_complete_items_only_after_successful_terminal_event() {
         }
         assert!(cache.read().unwrap().entries.is_empty());
         match finish {
-            "completed" => {
+            "completed" | "completed_empty" => {
+                let mut response = json!({"status":"completed"});
+                if finish == "completed_empty" { response["output"] = json!([]); }
                 translator
                     .process_frame(&frame(
-                        json!({"type":"response.completed","response":{"status":"completed"}}),
+                        json!({"type":"response.completed","response":response}),
                     ))
                     .unwrap();
             }
@@ -431,9 +433,9 @@ fn stream_records_complete_items_only_after_successful_terminal_event() {
         }
         assert_eq!(
             cache.read().unwrap().entries.len(),
-            usize::from(finish == "completed")
+            usize::from(finish.starts_with("completed"))
         );
-        if finish == "completed" {
+        if finish.starts_with("completed") {
             assert_eq!(
                 prepare(&p, &next_request(&first, &output()), &cache).status,
                 "replayed"

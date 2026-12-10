@@ -17,6 +17,18 @@ function Get-BridgeLocalAuthToken {
         return $token
     }
 
+    $serviceTokenFile = $null
+    if (-not $managedTokenFileRequested) {
+        $serviceEnvironment = Get-ItemPropertyValue -LiteralPath `
+            'HKLM:\SYSTEM\CurrentControlSet\Services\ClaudeCodeBridge' `
+            -Name Environment -ErrorAction SilentlyContinue
+        foreach ($entry in $serviceEnvironment) {
+            if ($entry.StartsWith('GEMINI_BRIDGE_LOCAL_TOKEN_FILE=', [StringComparison]::OrdinalIgnoreCase)) {
+                $serviceTokenFile = $entry.Substring('GEMINI_BRIDGE_LOCAL_TOKEN_FILE='.Length)
+                break
+            }
+        }
+    }
     $candidateFiles = [Collections.Generic.List[string]]::new()
     $candidates = if ($managedTokenFileRequested) {
         @($TokenFile)
@@ -25,7 +37,9 @@ function Get-BridgeLocalAuthToken {
         @(
             $TokenFile
             $env:GEMINI_BRIDGE_LOCAL_TOKEN_FILE
+            $serviceTokenFile
             (Join-Path $env:ProgramData 'ClaudeCodeBridge\local-auth-token')
+            (Join-Path $ProjectDir 'service\local-auth-token')
             (Join-Path $ProjectDir 'target\local-auth-token')
         )
     }

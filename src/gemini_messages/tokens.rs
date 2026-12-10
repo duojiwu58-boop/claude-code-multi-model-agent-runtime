@@ -202,7 +202,13 @@ fn gemini_count_tokens_request(
     let mut generate = Map::new();
     generate.insert("model".to_string(), json!(format!("models/{model}")));
     generate.insert("contents".to_string(), Value::Array(contents));
-    let system = value_to_text(request.get("system").unwrap_or(&Value::Null));
+    let system = interaction_system_instruction(
+        request,
+        messages,
+        interaction_messages_have_tool_history(messages)
+            && !interaction_history_supports_native_replay(messages),
+        repeated_interaction_tool_loop(messages).is_some(),
+    );
     if !system.is_empty() {
         generate.insert(
             "systemInstruction".to_string(),

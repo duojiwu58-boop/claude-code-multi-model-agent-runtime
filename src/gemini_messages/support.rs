@@ -49,6 +49,7 @@ pub(super) struct InteractionContinuationCache {
     calls: IndexMap<String, InteractionCallContinuation>,
     transcripts: IndexMap<String, String>,
     persistence_path: Option<PathBuf>,
+    persistence_writer: Arc<std::sync::Mutex<()>>,
 }
 
 impl Default for InteractionContinuationCache {
@@ -57,6 +58,7 @@ impl Default for InteractionContinuationCache {
             calls: IndexMap::new(),
             transcripts: IndexMap::new(),
             persistence_path: None,
+            persistence_writer: Default::default(),
         }
     }
 }

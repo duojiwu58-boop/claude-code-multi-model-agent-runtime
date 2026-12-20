@@ -170,6 +170,7 @@ async fn p0_failed_or_missing_active_profile_never_fails_over_and_recovers_on_ex
                 active_file: outcome.active_file,
                 active_issue: outcome.active_issue,
                 failed_profiles: failures,
+                ..Default::default()
             }),
             shutdown_tx,
             local_auth_token: token.into(),
@@ -1459,6 +1460,7 @@ async fn p2_native_openai_passthrough_preserves_caller_effort_and_identity_toggl
             active_file: restore.active_file,
             active_issue: restore.active_issue,
             failed_profiles: Vec::new(),
+            ..Default::default()
         }),
         shutdown_tx,
         local_auth_token: token.into(),

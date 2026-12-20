@@ -1824,6 +1824,7 @@ async fn phase2_e_windows_case_matching_strict_reload_three_state_identity_and_c
     // Corrupted matching profile under different casing MUST refuse auto-switch!
     let failed = vec![ProfileLoadFailure {
         file_name: "OpenAI-Responses.json".into(),
+        source: ProfileSource::Native,
         error: "Invalid JSON".into(),
     }];
     let fail_res = restore_profile_settings_with_policy(&mut [], &failed, &state_path, true);

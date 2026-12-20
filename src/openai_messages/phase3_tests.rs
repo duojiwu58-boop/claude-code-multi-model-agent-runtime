@@ -54,6 +54,7 @@ fn p3_build_state(
             active_file: active_file.into(),
             active_issue,
             failed_profiles,
+            skipped_native_profiles: Vec::new(),
         }),
         shutdown_tx,
         local_auth_token: token.into(),

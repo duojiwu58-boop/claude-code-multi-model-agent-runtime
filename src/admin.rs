@@ -1,5 +1,5 @@
 async fn admin_profiles(State(state): State<Arc<AppState>>) -> Response {
-    let (profiles, active_issue, failed_profiles) = {
+    let (profiles, active_issue, failed_profiles, disabled_profiles) = {
         let Ok(routing) = state.routing.read() else {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -16,9 +16,14 @@ async fn admin_profiles(State(state): State<Arc<AppState>>) -> Response {
         let failed_profiles = routing
             .failed_profiles
             .iter()
-            .map(|f| json!({"file": f.file_name, "error": f.error}))
+            .map(|f| json!({"file": f.file_name, "source": f.source.as_str(), "error": f.error}))
             .collect::<Vec<_>>();
-        (profiles, active_issue, failed_profiles)
+        let disabled_profiles = routing
+            .skipped_native_profiles
+            .iter()
+            .map(|s| json!({"file": s.file_name, "reason": s.reason.as_str(), "detail": s.detail}))
+            .collect::<Vec<_>>();
+        (profiles, active_issue, failed_profiles, disabled_profiles)
     };
     let config_stamp =
         match provider_config_stamp_async(state.providers_dir.clone(), state.settings_dir.clone())
@@ -37,6 +42,7 @@ async fn admin_profiles(State(state): State<Arc<AppState>>) -> Response {
         "profiles": profiles,
         "active_profile_issue": active_issue,
         "failed_profiles": failed_profiles,
+        "disabled_profiles": disabled_profiles,
         "config_stamp": config_stamp,
         "settings_stamp": config_stamp
     }))
@@ -73,6 +79,7 @@ fn provider_profile_json(p: &ProviderProfile, active_file: &str) -> Value {
     };
     json!({
         "file": p.file_name,
+        "source": p.source.as_str(),
         "name": p.display_name,
         "model": p.model,
         "base_url": redact_url_credentials(p.base_url.as_str()),
@@ -96,17 +103,19 @@ fn provider_profile_json(p: &ProviderProfile, active_file: &str) -> Value {
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let profile = active_provider_profile(&state);
-    // Keep unauthenticated /health minimal; never leak config paths or error details.
+    let issue = active_provider_issue(&state);
+    // Keep unauthenticated /health minimal; expose only safe static issue code (never paths or secrets).
     Json(json!({
         "status": "ok",
         "routing_ready": profile.is_some(),
+        "routing_issue_code": issue.as_ref().map(|i| i.code),
         "model": profile.as_ref().map(|p| &p.model),
         "active_profile": profile.as_ref().map(|p| provider_profile_json(p, &p.file_name))
     }))
 }
 
 async fn admin_status(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let (profile, active_issue, failed_profiles) = {
+    let (profile, active_issue, failed_profiles, disabled_profiles) = {
         let routing = state.routing.read().unwrap_or_else(|e| e.into_inner());
         let profile = if routing.active_file.is_empty() {
             None
@@ -122,9 +131,14 @@ async fn admin_status(State(state): State<Arc<AppState>>) -> Json<Value> {
         let failed_profiles = routing
             .failed_profiles
             .iter()
-            .map(|f| json!({"file": f.file_name, "error": f.error}))
+            .map(|f| json!({"file": f.file_name, "source": f.source.as_str(), "error": f.error}))
             .collect::<Vec<_>>();
-        (profile, active_issue, failed_profiles)
+        let disabled_profiles = routing
+            .skipped_native_profiles
+            .iter()
+            .map(|s| json!({"file": s.file_name, "reason": s.reason.as_str(), "detail": s.detail}))
+            .collect::<Vec<_>>();
+        (profile, active_issue, failed_profiles, disabled_profiles)
     };
     let stamp =
         provider_config_stamp_async(state.providers_dir.clone(), state.settings_dir.clone())
@@ -132,9 +146,11 @@ async fn admin_status(State(state): State<Arc<AppState>>) -> Json<Value> {
             .ok();
     Json(json!({
         "status": "ok",
+        "routing_ready": profile.is_some(),
         "active_profile": profile.as_ref().map(|p| provider_profile_json(p, &p.file_name)),
         "active_profile_issue": active_issue,
         "failed_profiles": failed_profiles,
+        "disabled_profiles": disabled_profiles,
         "gemini_thinking_level": profile.as_ref().and_then(gemini_messages::selected_level),
         "gemini_thinking_choices": profile.as_ref().map(gemini_messages::thinking_choices).unwrap_or(&[]),
         "gemini_thinking_locked": profile.as_ref().is_some_and(gemini_messages::thinking_locked),
@@ -145,7 +161,12 @@ async fn admin_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-async fn persist_selection(state: &AppState, file: &str, allow_recover_corrupt: bool) -> Result<(), String> {
+async fn persist_selection(
+    state: &AppState,
+    file: &str,
+    source: ProfileSource,
+    allow_recover_corrupt: bool,
+) -> Result<(), String> {
     let path = state.bridge_state_path.clone();
     let file = file.to_owned();
     let listen = state.listen.to_string();
@@ -170,6 +191,7 @@ async fn persist_selection(state: &AppState, file: &str, allow_recover_corrupt: 
             }
         };
         data.insert("active_profile".into(), json!(file));
+        data.insert("active_profile_source".into(), json!(source.as_str()));
         write_state_atomically(&path, &Value::Object(data).to_string())
     })
     .await
@@ -210,7 +232,7 @@ async fn admin_set_active_profile(
             .into_response();
     };
     let canonical_file = profile.file_name.clone();
-    if let Err(e) = persist_selection(&state, &canonical_file, true).await {
+    if let Err(e) = persist_selection(&state, &canonical_file, profile.source, true).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))).into_response();
     }
     {
@@ -235,17 +257,23 @@ fn split_profile_reload_error(error: &str) -> (Option<String>, String) {
 async fn admin_reload_profiles(State(state): State<Arc<AppState>>) -> Response {
     let _transition = state.admin_state_lock.lock().await;
     let loader = state.clone();
-    let (profiles, restore) = match tokio::task::spawn_blocking(move || {
+    let (loaded, restore) = match tokio::task::spawn_blocking(move || {
         let proxy = load_persisted_gemini_proxy(&loader.bridge_state_path)
             .unwrap_or_else(|| loader.gemini_proxy.clone());
-        let mut profiles = load_profiles(
+        let mut loaded = load_profiles_report(
             &loader.providers_dir,
             &loader.settings_dir,
             loader.listen,
             proxy.as_deref(),
+            false,
         )?;
-        let restore = restore_profile_settings_checked(&mut profiles, &[], &loader.bridge_state_path);
-        Ok::<_, String>((profiles, restore))
+        let restore = restore_profile_settings_full(
+            &mut loaded.profiles,
+            &loaded.failures,
+            &loaded.skipped_native,
+            &loader.bridge_state_path,
+        );
+        Ok::<_, String>((loaded, restore))
     })
     .await
     {
@@ -270,17 +298,19 @@ async fn admin_reload_profiles(State(state): State<Arc<AppState>>) -> Response {
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     if restore.should_persist_initial_selection && !restore.active_file.is_empty() {
-        if let Err(e) = persist_selection(&state, &restore.active_file, false).await {
+        let source = restore.active_source.unwrap_or(ProfileSource::Native);
+        if let Err(e) = persist_selection(&state, &restore.active_file, source, false).await {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))).into_response();
         }
     }
-    let count = profiles.len();
+    let count = loaded.profiles.len();
     let active_issue_json = restore.active_issue.as_ref().map(ActiveProfileIssue::to_json);
     *state.routing.write().unwrap_or_else(|p| p.into_inner()) = ProviderRoutingState {
-        profiles,
+        profiles: loaded.profiles,
         active_file: restore.active_file,
         active_issue: restore.active_issue,
-        failed_profiles: Vec::new(),
+        failed_profiles: loaded.failures,
+        skipped_native_profiles: loaded.skipped_native,
     };
     Json(json!({
         "status": "ok",

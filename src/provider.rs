@@ -439,8 +439,21 @@ fn apply_deepseek_effort_to_map(body: &mut Map<String, Value>, effort: &str) {
 
 struct ProfileRestoreOutcome {
     active_file: String,
+    active_source: Option<ProfileSource>,
     active_issue: Option<ActiveProfileIssue>,
     should_persist_initial_selection: bool,
+}
+
+struct ProfileLoadReport {
+    profiles: Vec<ProviderProfile>,
+    failures: Vec<ProfileLoadFailure>,
+    skipped_native: Vec<SkippedNativeProfile>,
+}
+
+enum ParsedProfile {
+    Loaded(Box<ProviderProfile>),
+    Disabled,
+    Skipped(String),
 }
 
 #[cfg(test)]
@@ -453,12 +466,50 @@ fn restore_profile_settings_checked(
     failed_profiles: &[ProfileLoadFailure],
     state_path: &Path,
 ) -> ProfileRestoreOutcome {
-    restore_profile_settings_with_policy(profiles, failed_profiles, state_path, cfg!(windows))
+    restore_profile_settings_full_with_policy(
+        profiles,
+        failed_profiles,
+        &[],
+        state_path,
+        cfg!(windows),
+    )
 }
 
+fn restore_profile_settings_full(
+    profiles: &mut [ProviderProfile],
+    failed_profiles: &[ProfileLoadFailure],
+    skipped_native: &[SkippedNativeProfile],
+    state_path: &Path,
+) -> ProfileRestoreOutcome {
+    restore_profile_settings_full_with_policy(
+        profiles,
+        failed_profiles,
+        skipped_native,
+        state_path,
+        cfg!(windows),
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn restore_profile_settings_with_policy(
     profiles: &mut [ProviderProfile],
     failed_profiles: &[ProfileLoadFailure],
+    state_path: &Path,
+    allow_case_insensitive: bool,
+) -> ProfileRestoreOutcome {
+    restore_profile_settings_full_with_policy(
+        profiles,
+        failed_profiles,
+        &[],
+        state_path,
+        allow_case_insensitive,
+    )
+}
+
+fn restore_profile_settings_full_with_policy(
+    profiles: &mut [ProviderProfile],
+    failed_profiles: &[ProfileLoadFailure],
+    skipped_native: &[SkippedNativeProfile],
     state_path: &Path,
     allow_case_insensitive: bool,
 ) -> ProfileRestoreOutcome {
@@ -546,6 +597,7 @@ fn restore_profile_settings_with_policy(
             );
             ProfileRestoreOutcome {
                 active_file: String::new(),
+                active_source: None,
                 active_issue: Some(ActiveProfileIssue {
                     code: "state_file_corrupted",
                     requested_file: None,
@@ -558,6 +610,37 @@ fn restore_profile_settings_with_policy(
         }
         BridgeStateRead::Loaded(ref saved) => match saved.get("active_profile") {
             Some(Value::String(file_name)) if !file_name.trim().is_empty() => {
+                let saved_source = match saved.get("active_profile_source") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => ProfileSource::parse(s)
+                        .map(Some)
+                        .ok_or_else(|| format!("Invalid persisted active_profile_source '{s}'")),
+                    Some(_) => Err("Persisted 'active_profile_source' must be a string".to_string()),
+                };
+                let saved_source = match saved_source {
+                    Ok(src) => src,
+                    Err(reason) => {
+                        let safe_reason = sanitize_profile_error_message(&reason);
+                        error!(
+                            path = %state_path.display(),
+                            reason = %safe_reason,
+                            "Persisted active_profile_source is invalid; refusing automatic failover"
+                        );
+                        return ProfileRestoreOutcome {
+                            active_file: String::new(),
+                            active_source: None,
+                            active_issue: Some(ActiveProfileIssue {
+                                code: "state_file_corrupted",
+                                requested_file: Some(file_name.clone()),
+                                message: format!(
+                                    "Persisted provider source metadata is invalid ({safe_reason}). Automatic provider fallback is disabled; explicitly select a provider."
+                                ),
+                            }),
+                            should_persist_initial_selection: false,
+                        };
+                    }
+                };
+
                 let valid_match = match_by_file_name_with_policy(
                     profiles,
                     file_name,
@@ -570,36 +653,203 @@ fn restore_profile_settings_with_policy(
                     |f| f.file_name.as_str(),
                     allow_case_insensitive,
                 );
+                let skipped_match = match_by_file_name_with_policy(
+                    skipped_native,
+                    file_name,
+                    |s| s.file_name.as_str(),
+                    allow_case_insensitive,
+                );
+
+                // Never allow a broken or disabled/skipped native profile to be silently
+                // taken over by another profile (even an Exact-named legacy profile).
+                match failed_match {
+                    ProfileNameMatch::Exact(failure)
+                    | ProfileNameMatch::CaseInsensitiveUnique(failure)
+                        if failure.source == ProfileSource::Native =>
+                    {
+                        let safe_err = sanitize_profile_error_message(&failure.error);
+                        error!(
+                            requested_profile = %file_name,
+                            matched_file = %failure.file_name,
+                            reason = %safe_err,
+                            "Previously selected active native provider failed to load; refusing automatic failover"
+                        );
+                        return ProfileRestoreOutcome {
+                            active_file: String::new(),
+                            active_source: None,
+                            active_issue: Some(ActiveProfileIssue {
+                                code: "active_profile_load_failed",
+                                requested_file: Some(failure.file_name.clone()),
+                                message: format!(
+                                    "Previously active provider '{}' failed to load ({safe_err}). Automatic failover to another provider is disabled; fix the configuration or explicitly select another provider.",
+                                    failure.file_name
+                                ),
+                            }),
+                            should_persist_initial_selection: false,
+                        };
+                    }
+                    ProfileNameMatch::Ambiguous => {
+                        error!(
+                            requested_profile = %file_name,
+                            "Multiple failed provider profiles match active_profile; refusing automatic selection"
+                        );
+                        return ProfileRestoreOutcome {
+                            active_file: String::new(),
+                            active_source: None,
+                            active_issue: Some(ActiveProfileIssue {
+                                code: "active_profile_ambiguous",
+                                requested_file: Some(file_name.clone()),
+                                message: format!(
+                                    "Previously active provider '{}' matched multiple failed files with different casing. Automatic failover is disabled; explicitly select the intended provider.",
+                                    file_name
+                                ),
+                            }),
+                            should_persist_initial_selection: false,
+                        };
+                    }
+                    _ => {}
+                }
+
+                match skipped_match {
+                    ProfileNameMatch::Exact(skipped)
+                    | ProfileNameMatch::CaseInsensitiveUnique(skipped) => {
+                        let (code, msg) = match skipped.reason {
+                            NativeSkipReason::Disabled => (
+                                "active_profile_disabled",
+                                format!(
+                                    "Previously active provider '{}' is disabled (enabled: false). Automatic failover to another provider is disabled; re-enable the profile or explicitly select another provider.",
+                                    skipped.file_name
+                                ),
+                            ),
+                            NativeSkipReason::RetiredOrLoopback => (
+                                "active_profile_missing",
+                                format!(
+                                    "Previously active provider '{}' was skipped ({}). Automatic failover to another provider is disabled; restore the profile or explicitly select another provider.",
+                                    skipped.file_name,
+                                    sanitize_profile_error_message(&skipped.detail)
+                                ),
+                            ),
+                        };
+                        error!(
+                            requested_profile = %file_name,
+                            matched_file = %skipped.file_name,
+                            code = %code,
+                            "Previously selected native provider is disabled or skipped; refusing automatic failover"
+                        );
+                        return ProfileRestoreOutcome {
+                            active_file: String::new(),
+                            active_source: None,
+                            active_issue: Some(ActiveProfileIssue {
+                                code,
+                                requested_file: Some(skipped.file_name.clone()),
+                                message: msg,
+                            }),
+                            should_persist_initial_selection: false,
+                        };
+                    }
+                    ProfileNameMatch::Ambiguous => {
+                        return ProfileRestoreOutcome {
+                            active_file: String::new(),
+                            active_source: None,
+                            active_issue: Some(ActiveProfileIssue {
+                                code: "active_profile_ambiguous",
+                                requested_file: Some(file_name.clone()),
+                                message: format!(
+                                    "Previously active provider '{}' matched multiple disabled/skipped native files. Automatic failover is disabled; explicitly select the intended provider.",
+                                    file_name
+                                ),
+                            }),
+                            should_persist_initial_selection: false,
+                        };
+                    }
+                    ProfileNameMatch::NotFound => {}
+                }
+
                 match (valid_match, failed_match) {
-                    (ProfileNameMatch::Exact(profile), _) => ProfileRestoreOutcome {
-                        active_file: profile.file_name.clone(),
-                        active_issue: None,
-                        should_persist_initial_selection: false,
-                    },
                     (
-                        ProfileNameMatch::CaseInsensitiveUnique(profile),
+                        ProfileNameMatch::Exact(profile)
+                        | ProfileNameMatch::CaseInsensitiveUnique(profile),
                         ProfileNameMatch::NotFound,
                     ) => {
-                        info!(
-                            saved_name = %file_name,
-                            canonical_name = %profile.file_name,
-                            "Restored active provider using unique case-insensitive filename match"
-                        );
+                        if let Some(expected_source) = saved_source {
+                            if profile.source != expected_source {
+                                error!(
+                                    requested_profile = %file_name,
+                                    expected_source = expected_source.as_str(),
+                                    found_source = profile.source.as_str(),
+                                    "Persisted active provider source conflicts with loaded profile source; refusing automatic failover"
+                                );
+                                return ProfileRestoreOutcome {
+                                    active_file: String::new(),
+                                    active_source: None,
+                                    active_issue: Some(ActiveProfileIssue {
+                                        code: "active_profile_source_conflict",
+                                        requested_file: Some(file_name.clone()),
+                                        message: format!(
+                                            "Previously active {} provider '{}' is unavailable and will not be replaced by a {} provider of the same name. Automatic failover is disabled; restore the original provider or explicitly select another provider.",
+                                            expected_source.as_str(),
+                                            file_name,
+                                            profile.source.as_str()
+                                        ),
+                                    }),
+                                    should_persist_initial_selection: false,
+                                };
+                            }
+                        }
+                        if profile.file_name != *file_name {
+                            info!(
+                                saved_name = %file_name,
+                                canonical_name = %profile.file_name,
+                                "Restored active provider using unique case-insensitive filename match"
+                            );
+                        }
                         ProfileRestoreOutcome {
                             active_file: profile.file_name.clone(),
+                            active_source: Some(profile.source),
                             active_issue: None,
                             should_persist_initial_selection: false,
                         }
                     }
-                    (ProfileNameMatch::Ambiguous, _)
-                    | (ProfileNameMatch::CaseInsensitiveUnique(_), _)
-                    | (_, ProfileNameMatch::Ambiguous) => {
+                    (
+                        ProfileNameMatch::Exact(profile),
+                        ProfileNameMatch::Exact(failure)
+                        | ProfileNameMatch::CaseInsensitiveUnique(failure),
+                    )
+                    | (
+                        ProfileNameMatch::CaseInsensitiveUnique(profile),
+                        ProfileNameMatch::Exact(failure)
+                        | ProfileNameMatch::CaseInsensitiveUnique(failure),
+                    ) => {
+                        let safe_err = sanitize_profile_error_message(&failure.error);
+                        error!(
+                            requested_profile = %file_name,
+                            valid_file = %profile.file_name,
+                            failed_file = %failure.file_name,
+                            reason = %safe_err,
+                            "Active provider matched both a valid profile and a failed profile; refusing automatic selection"
+                        );
+                        ProfileRestoreOutcome {
+                            active_file: String::new(),
+                            active_source: None,
+                            active_issue: Some(ActiveProfileIssue {
+                                code: "active_profile_source_conflict",
+                                requested_file: Some(file_name.clone()),
+                                message: format!(
+                                    "Previously active provider '{}' conflicts with a failed configuration '{}' ({safe_err}). Automatic failover is disabled; resolve the conflict or explicitly select a provider.",
+                                    file_name, failure.file_name
+                                ),
+                            }),
+                            should_persist_initial_selection: false,
+                        }
+                    }
+                    (ProfileNameMatch::Ambiguous, _) | (_, ProfileNameMatch::Ambiguous) => {
                         error!(
                             requested_profile = %file_name,
                             "Multiple provider profiles match active_profile case-insensitively; refusing automatic selection"
                         );
                         ProfileRestoreOutcome {
                             active_file: String::new(),
+                            active_source: None,
                             active_issue: Some(ActiveProfileIssue {
                                 code: "active_profile_ambiguous",
                                 requested_file: Some(file_name.clone()),
@@ -625,6 +875,7 @@ fn restore_profile_settings_with_policy(
                         );
                         ProfileRestoreOutcome {
                             active_file: String::new(),
+                            active_source: None,
                             active_issue: Some(ActiveProfileIssue {
                                 code: "active_profile_load_failed",
                                 requested_file: Some(failure.file_name.clone()),
@@ -643,6 +894,7 @@ fn restore_profile_settings_with_policy(
                         );
                         ProfileRestoreOutcome {
                             active_file: String::new(),
+                            active_source: None,
                             active_issue: Some(ActiveProfileIssue {
                                 code: "active_profile_missing",
                                 requested_file: Some(file_name.clone()),
@@ -665,6 +917,7 @@ fn restore_profile_settings_with_policy(
                 );
                 ProfileRestoreOutcome {
                     active_file: String::new(),
+                    active_source: None,
                     active_issue: Some(ActiveProfileIssue {
                         code: "state_file_corrupted",
                         requested_file: None,
@@ -682,12 +935,14 @@ fn select_initial_profile(profiles: &[ProviderProfile]) -> ProfileRestoreOutcome
     if let Some(first) = profiles.first() {
         ProfileRestoreOutcome {
             active_file: first.file_name.clone(),
+            active_source: Some(first.source),
             active_issue: None,
             should_persist_initial_selection: true,
         }
     } else {
         ProfileRestoreOutcome {
             active_file: String::new(),
+            active_source: None,
             active_issue: Some(ActiveProfileIssue {
                 code: "no_profiles_available",
                 requested_file: None,
@@ -751,14 +1006,28 @@ fn parse_http_url(value: &str, listen: SocketAddr) -> Result<Url, String> {
     Ok(url)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_profile(
     name: String,
     config: &Map<String, Value>,
     listen: SocketAddr,
     gemini_proxy: Option<&str>,
 ) -> Result<Option<ProviderProfile>, String> {
+    match parse_profile_detailed(name, ProfileSource::Native, config, listen, gemini_proxy)? {
+        ParsedProfile::Loaded(p) => Ok(Some(*p)),
+        ParsedProfile::Disabled | ParsedProfile::Skipped(_) => Ok(None),
+    }
+}
+
+fn parse_profile_detailed(
+    name: String,
+    source: ProfileSource,
+    config: &Map<String, Value>,
+    listen: SocketAddr,
+    gemini_proxy: Option<&str>,
+) -> Result<ParsedProfile, String> {
     if config.get("enabled") == Some(&Value::Bool(false)) {
-        return Ok(None);
+        return Ok(ParsedProfile::Disabled);
     }
     let method = profile_string(config, &["protocol"]).unwrap_or_else(|| "openai".into());
     let (protocol, creation_path) = match method.to_ascii_lowercase().as_str() {
@@ -767,13 +1036,17 @@ fn parse_profile(
         "claude" | "anthropic" | "messages" => (Protocol::Anthropic, "messages"),
         "gemini" => (Protocol::Gemini, "generateContent"),
         "gemini-interactions" => (Protocol::Gemini, "interactions"),
-        "local-gemini" | "codex" | "antigravity-ls" => return Ok(None),
+        "local-gemini" | "codex" | "antigravity-ls" => {
+            return Ok(ParsedProfile::Skipped(format!(
+                "Retired protocol '{method}'"
+            )));
+        }
         _ => return Err(format!("Unknown protocol '{method}'")),
     };
     let base = profile_string(config, &["base_url", "baseURL"]).ok_or("Missing base_url")?;
     let mut base_url = match parse_http_url(&base, listen) {
         Err(e) if protocol == Protocol::Gemini && e == "Profile points back at this bridge" => {
-            return Ok(None)
+            return Ok(ParsedProfile::Skipped(e));
         }
         result => result?,
     };
@@ -890,11 +1163,12 @@ fn parse_profile(
     } else {
         None
     };
-    Ok(Some(ProviderProfile {
+    Ok(ParsedProfile::Loaded(Box::new(ProviderProfile {
         gemini_options,
         openai_options,
         context_window: config.get("context_window").and_then(Value::as_u64),
         file_name: name,
+        source,
         display_name: profile_string(config, &["name"]).unwrap_or_else(|| model.clone()),
         route_messages,
         identity: default_identity.clone(),
@@ -913,7 +1187,7 @@ fn parse_profile(
         managed_key,
         proxy_url,
         client,
-    }))
+    })))
 }
 
 fn legacy_config(settings: &Value, listen: SocketAddr) -> Option<Map<String, Value>> {
@@ -940,14 +1214,14 @@ fn legacy_config(settings: &Value, listen: SocketAddr) -> Option<Map<String, Val
     config.as_object().cloned()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_profiles(
     dir: &Path,
     settings: &Path,
     listen: SocketAddr,
     gemini_proxy: Option<&str>,
 ) -> Result<Vec<ProviderProfile>, String> {
-    load_profiles_detailed(dir, settings, listen, gemini_proxy, false)
-        .map(|(profiles, _)| profiles)
+    load_profiles_report(dir, settings, listen, gemini_proxy, false).map(|r| r.profiles)
 }
 
 #[allow(dead_code)]
@@ -958,10 +1232,10 @@ fn load_profiles_with_policy(
     gemini_proxy: Option<&str>,
     skip_invalid: bool,
 ) -> Result<Vec<ProviderProfile>, String> {
-    load_profiles_detailed(dir, settings, listen, gemini_proxy, skip_invalid)
-        .map(|(profiles, _)| profiles)
+    load_profiles_report(dir, settings, listen, gemini_proxy, skip_invalid).map(|r| r.profiles)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_profiles_detailed(
     dir: &Path,
     settings: &Path,
@@ -969,22 +1243,72 @@ fn load_profiles_detailed(
     gemini_proxy: Option<&str>,
     skip_invalid: bool,
 ) -> Result<(Vec<ProviderProfile>, Vec<ProfileLoadFailure>), String> {
+    let report = load_profiles_report(dir, settings, listen, gemini_proxy, skip_invalid)?;
+    Ok((report.profiles, report.failures))
+}
+
+fn load_profiles_report(
+    dir: &Path,
+    settings: &Path,
+    listen: SocketAddr,
+    gemini_proxy: Option<&str>,
+    skip_invalid: bool,
+) -> Result<ProfileLoadReport, String> {
+    load_profiles_report_with_policy(dir, settings, listen, gemini_proxy, skip_invalid, cfg!(windows))
+}
+
+fn load_profiles_report_with_policy(
+    dir: &Path,
+    settings: &Path,
+    listen: SocketAddr,
+    gemini_proxy: Option<&str>,
+    skip_invalid: bool,
+    allow_case_insensitive: bool,
+) -> Result<ProfileLoadReport, String> {
+    let native_paths = provider_profile_paths(dir, is_native_provider_file_name)?;
+    // Claim EVERY native provider filename upfront BEFORE parsing so a broken,
+    // disabled (`enabled: false`), unsupported, or skipped native file can NEVER
+    // be silently hijacked by an auto-imported legacy settings file.
+    let mut native_claimed_exact = std::collections::HashSet::with_capacity(native_paths.len());
+    let mut native_claimed_lower = std::collections::HashSet::with_capacity(native_paths.len());
+    for path in &native_paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        native_claimed_lower.insert(name.to_ascii_lowercase());
+        native_claimed_exact.insert(name);
+    }
+
     let mut profiles = Vec::new();
     let mut failures = Vec::new();
-    for path in provider_profile_paths(dir, is_native_provider_file_name)? {
+    let mut skipped_native = Vec::new();
+
+    for path in native_paths {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let result = read_profile_json(&path).and_then(|json| {
             let object = json.as_object().ok_or("Expected a profile object")?;
-            parse_profile(name.clone(), object, listen, gemini_proxy)
+            parse_profile_detailed(name.clone(), ProfileSource::Native, object, listen, gemini_proxy)
         });
         match result {
-            Ok(Some(profile)) => profiles.push(profile),
-            Ok(None) => (),
+            Ok(ParsedProfile::Loaded(profile)) => profiles.push(*profile),
+            Ok(ParsedProfile::Disabled) => {
+                skipped_native.push(SkippedNativeProfile {
+                    file_name: name,
+                    reason: NativeSkipReason::Disabled,
+                    detail: "Profile is disabled (enabled: false)".to_string(),
+                });
+            }
+            Ok(ParsedProfile::Skipped(detail)) => {
+                skipped_native.push(SkippedNativeProfile {
+                    file_name: name,
+                    reason: NativeSkipReason::RetiredOrLoopback,
+                    detail,
+                });
+            }
             Err(error) if skip_invalid => {
                 let safe_error = sanitize_profile_error_message(&error);
                 warn!("Skipping invalid profile '{name}': {safe_error}");
                 failures.push(ProfileLoadFailure {
                     file_name: name,
+                    source: ProfileSource::Native,
                     error: safe_error,
                 });
             }
@@ -994,31 +1318,57 @@ fn load_profiles_detailed(
             }
         }
     }
+
     for path in provider_profile_paths(settings, is_provider_profile_file_name)? {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let shadowed_by_native = if allow_case_insensitive {
+            native_claimed_lower.contains(&name.to_ascii_lowercase())
+        } else {
+            native_claimed_exact.contains(&name)
+        };
+        if shadowed_by_native {
+            info!(
+                file = %name,
+                "Skipping legacy settings profile shadowed by native provider file"
+            );
+            continue;
+        }
         let result = read_profile_json(&path).and_then(|v| match legacy_config(&v, listen) {
-            Some(config) => parse_profile(name.clone(), &config, listen, gemini_proxy),
-            None => Ok(None),
+            Some(config) => {
+                parse_profile_detailed(name.clone(), ProfileSource::Legacy, &config, listen, gemini_proxy)
+            }
+            None => Ok(ParsedProfile::Skipped(
+                "Not a usable legacy settings profile".to_string(),
+            )),
         });
         match result {
-            Ok(Some(p))
+            Ok(ParsedProfile::Loaded(p))
                 if !profiles.iter().any(|other| {
-                    other.file_name.eq_ignore_ascii_case(&name)
-                        || (other.base_url == p.base_url && other.model == p.model)
+                    let same_name = if allow_case_insensitive {
+                        other.file_name.eq_ignore_ascii_case(&name)
+                    } else {
+                        other.file_name == name
+                    };
+                    same_name || (other.base_url == p.base_url && other.model == p.model)
                 }) =>
             {
-                profiles.push(p)
+                profiles.push(*p)
             }
             Err(e) => {
                 let safe_error = sanitize_profile_error_message(&e);
                 warn!("Skipping optional legacy profile '{name}': {safe_error}");
                 failures.push(ProfileLoadFailure {
                     file_name: name,
+                    source: ProfileSource::Legacy,
                     error: safe_error,
                 });
             }
             _ => (),
         }
     }
-    Ok((profiles, failures))
+    Ok(ProfileLoadReport {
+        profiles,
+        failures,
+        skipped_native,
+    })
 }

@@ -15,9 +15,55 @@ impl Protocol {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileSource {
+    Native,
+    Legacy,
+}
+
+impl ProfileSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native" => Some(Self::Native),
+            "legacy" => Some(Self::Legacy),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeSkipReason {
+    Disabled,
+    RetiredOrLoopback,
+}
+
+impl NativeSkipReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::RetiredOrLoopback => "skipped",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SkippedNativeProfile {
+    file_name: String,
+    reason: NativeSkipReason,
+    detail: String,
+}
+
 #[derive(Clone)]
 struct ProviderProfile {
     file_name: String,
+    source: ProfileSource,
     display_name: String,
     model: String,
     route_messages: bool,
@@ -192,6 +238,7 @@ impl ProviderProfile {
 #[derive(Clone, Debug)]
 struct ProfileLoadFailure {
     file_name: String,
+    source: ProfileSource,
     error: String,
 }
 
@@ -236,4 +283,5 @@ struct ProviderRoutingState {
     active_file: String,
     active_issue: Option<ActiveProfileIssue>,
     failed_profiles: Vec<ProfileLoadFailure>,
+    skipped_native_profiles: Vec<SkippedNativeProfile>,
 }

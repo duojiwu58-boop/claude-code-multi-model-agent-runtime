@@ -99,24 +99,29 @@ where
         .filter(|s| !s.trim().is_empty());
     let gemini_proxy = load_persisted_gemini_proxy(&bridge_state_path)
         .unwrap_or_else(|| fallback_gemini_proxy.clone());
-    let (mut profiles, failed_profiles) = load_profiles_detailed(
+    let mut loaded = load_profiles_report(
         &providers_dir,
         &settings_dir,
         address,
         gemini_proxy.as_deref(),
         true,
     )?;
-    let restore =
-        restore_profile_settings_checked(&mut profiles, &failed_profiles, &bridge_state_path);
+    let restore = restore_profile_settings_full(
+        &mut loaded.profiles,
+        &loaded.failures,
+        &loaded.skipped_native,
+        &bridge_state_path,
+    );
     let state = Arc::new(AppState {
         openai_continuations: Default::default(),
         openai_diagnostics: Default::default(),
         gemini_continuations: gemini_messages::continuations(&bridge_state_path),
         routing: RwLock::new(ProviderRoutingState {
-            profiles,
+            profiles: loaded.profiles,
             active_file: restore.active_file,
             active_issue: restore.active_issue,
-            failed_profiles,
+            failed_profiles: loaded.failures,
+            skipped_native_profiles: loaded.skipped_native,
         }),
         local_auth_token,
         fallback_api_key,

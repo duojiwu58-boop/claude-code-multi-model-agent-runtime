@@ -127,6 +127,7 @@ where
         gemini_proxy: fallback_gemini_proxy,
         shutdown_tx,
         admin_state_lock: Default::default(),
+        deep_probe_in_flight: Default::default(),
     });
     let app = native_router(state.clone());
     let listener = tokio::net::TcpListener::bind(address)

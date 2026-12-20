@@ -42,7 +42,7 @@ async fn reload_refreshes_proxy_and_keeps_routing_when_a_profile_is_invalid() {
         shutdown_tx, local_auth_token:"test".into(), fallback_api_key:None,
         settings_dir:settings.clone(), providers_dir:providers.clone(), bridge_state_path:state_path.clone(),
         listen:"127.0.0.1:18787".parse().unwrap(), gemini_proxy:Some("http://127.0.0.1:1080".into()),
-        admin_state_lock:Default::default(),
+        admin_state_lock:Default::default(), deep_probe_in_flight:Default::default(),
     });
     for (saved, expected) in [
         (json!({"gemini_proxy":"http://127.0.0.1:1081"}), Some("http://127.0.0.1:1081")),
@@ -235,7 +235,7 @@ async fn gemini_effort_restores_old_state_and_reaches_interactions_without_chang
         gemini_continuations: Default::default(), routing: RwLock::new(ProviderRoutingState {profiles, active_file, ..Default::default()}),
         listen, local_auth_token:"test".into(), fallback_api_key:None, settings_dir:settings,
         providers_dir:dir.clone(), bridge_state_path:state_path.clone(), shutdown_tx,
-        gemini_proxy:None, admin_state_lock:Default::default(),
+        gemini_proxy:None, admin_state_lock:Default::default(), deep_probe_in_flight:Default::default(),
     });
     let (bridge, task) = serve_test(native_router(state)).await;
     let client = Client::builder().no_proxy().build().unwrap();
@@ -334,7 +334,7 @@ async fn production_router_forwards_native_requests_and_rejects_removed_paths() 
         bridge_state_path: settings.join("state"),
         shutdown_tx,
         gemini_proxy: None,
-        admin_state_lock: Default::default(),
+        admin_state_lock: Default::default(), deep_probe_in_flight: Default::default(),
     });
     let (bridge, task) = serve_test(native_router(state.clone())).await;
     let base = format!("http://{bridge}");
@@ -568,7 +568,7 @@ async fn native_resource_routing_handles_shared_skills_chatkit_colon_ids_and_gem
         bridge_state_path: settings.join("state"),
         shutdown_tx,
         gemini_proxy: None,
-        admin_state_lock: Default::default(),
+        admin_state_lock: Default::default(), deep_probe_in_flight: Default::default(),
     });
     let (bridge, task) = serve_test(native_router(state)).await;
     let base = format!("http://{bridge}");
@@ -891,7 +891,7 @@ async fn admin_profile_test_validates_consumable_output_and_reports_transport() 
         bridge_state_path: settings.join("state"),
         shutdown_tx,
         gemini_proxy: None,
-        admin_state_lock: Default::default(),
+        admin_state_lock: Default::default(), deep_probe_in_flight: Default::default(),
     });
     let (bridge, task) = serve_test(native_router(state)).await;
     let base = format!("http://{bridge}");
@@ -1302,7 +1302,7 @@ async fn openai_messages_adapter_maps_chat_and_responses_and_rejects_unsupported
         bridge_state_path: settings.join("state"),
         shutdown_tx,
         gemini_proxy: None,
-        admin_state_lock: Default::default(),
+        admin_state_lock: Default::default(), deep_probe_in_flight: Default::default(),
     });
     let (bridge, task) = serve_test(native_router(state)).await;
     let base = format!("http://{bridge}");
@@ -1796,7 +1796,7 @@ async fn openai_messages_streaming_handles_parallel_tools_split_utf8_failures_an
         bridge_state_path: settings.join("state"),
         shutdown_tx,
         gemini_proxy: None,
-        admin_state_lock: Default::default(),
+        admin_state_lock: Default::default(), deep_probe_in_flight: Default::default(),
     });
     let (bridge, task) = serve_test(native_router(state)).await;
     let base = format!("http://{bridge}");
@@ -2011,7 +2011,7 @@ async fn deepseek_anthropic_reasoning_effort_controls_messages_probe_and_persist
         bridge_state_path: state_path.clone(),
         shutdown_tx,
         gemini_proxy: None,
-        admin_state_lock: Default::default(),
+        admin_state_lock: Default::default(), deep_probe_in_flight: Default::default(),
     });
     let (bridge, task) = serve_test(native_router(state)).await;
     let client = Client::builder().no_proxy().build().unwrap();
@@ -2299,7 +2299,7 @@ async fn deepseek_trailing_slash_messages_routes_through_prepare_and_normalizes_
         bridge_state_path: state_path,
         shutdown_tx,
         gemini_proxy: None,
-        admin_state_lock: Default::default(),
+        admin_state_lock: Default::default(), deep_probe_in_flight: Default::default(),
     });
     let (bridge, task) = serve_test(native_router(state)).await;
     let client = Client::builder().no_proxy().build().unwrap();

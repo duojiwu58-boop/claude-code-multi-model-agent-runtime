@@ -28,6 +28,8 @@ struct ResponsesContinuation {
     effective_system: Option<String>,
     identity: Option<String>,
     text_format: Option<Value>,
+    system_update_count: usize,
+    system_update_bytes: usize,
     created: Instant,
     bytes: usize,
 }
@@ -83,6 +85,10 @@ struct ResponsesReplay {
     reasoning_context: Option<String>,
     status: &'static str,
     diagnostic_miss_reason: Option<&'static str>,
+    replay_reset_reason: Option<&'static str>,
+    system_update_count: usize,
+    system_update_bytes: usize,
+    replay_entry_bytes: Option<usize>,
     build_meta: RequestBuildMeta,
     done_items: std::collections::BTreeMap<usize, Value>,
     seen_indices: std::collections::BTreeSet<usize>,
@@ -149,7 +155,7 @@ impl ResponsesReplay {
         cache: Arc<RwLock<ResponsesContinuationCache>>,
         stream: bool,
     ) -> Result<Self, String> {
-        let (mut wire, build_meta) =
+        let (mut wire, mut build_meta) =
             build_responses_request_with_meta(profile, request, stream, false)?;
         let effective_system = extract_system_prompt(request)?;
         let mut visible = wire["input"].as_array().unwrap().clone();
@@ -282,11 +288,17 @@ impl ResponsesReplay {
             cache.write().unwrap_or_else(|p| p.into_inner()).prune();
         }
 
+        let mut replay_reset_reason = None;
+        let mut system_update_count = 0usize;
+        let mut system_update_bytes = 0usize;
+        let mut replay_entry_bytes = None;
+
         if let Some(entry) = matched {
+            let mut candidate_wire = wire.clone();
             match Self::continue_wire(
                 profile,
                 &entry,
-                &mut wire,
+                &mut candidate_wire,
                 &visible,
                 &client_system,
                 &effective_system,
@@ -295,16 +307,22 @@ impl ResponsesReplay {
                 &reasoning_context,
                 &catalog,
             ) {
-                Ok(merged_catalog) => {
+                Ok((merged_catalog, next_sys_count, next_sys_bytes)) => {
+                    wire = candidate_wire;
                     catalog = merged_catalog;
                     status = "replayed";
                     diagnostic_miss_reason = None;
+                    system_update_count = next_sys_count;
+                    system_update_bytes = next_sys_bytes;
+                    replay_entry_bytes = Some(entry.bytes);
                 }
                 Err(reason) => {
                     // A deliberate new segment is safer than sending incompatible
-                    // opaque items and relying on the upstream to silently drop them.
+                    // opaque items or unbounded duplicated system prompts.
                     status = reason;
                     diagnostic_miss_reason = Some(reason);
+                    replay_reset_reason = Some(reason);
+                    replay_entry_bytes = Some(entry.bytes);
                     warn!(
                         reason,
                         "Responses continuation reset; replaying visible history"
@@ -312,6 +330,31 @@ impl ResponsesReplay {
                 }
             }
         }
+
+        // Re-evaluate estimated input tokens and output budget on the FINAL assembled wire
+        // (which now includes any replayed history, encrypted reasoning, dynamic developer
+        // updates, configuration_update, additional_tools, and base tool catalog).
+        let caps = profile.openai_capabilities();
+        let final_est_input = estimate_wire_input_tokens(&wire);
+        build_meta.estimated_input_tokens = Some(final_est_input);
+        build_meta.long_context_warning = caps
+            .long_context_threshold
+            .is_some_and(|threshold| final_est_input > threshold);
+        if let Some(requested_limit) = build_meta.requested_max_tokens {
+            let decision = resolve_output_budget(
+                requested_limit,
+                profile,
+                &caps,
+                profile.effective_openai_effort(),
+                final_est_input,
+            )?;
+            build_meta.apply_budget_decision(decision, final_est_input);
+            wire.as_object_mut().unwrap().insert(
+                "max_output_tokens".into(),
+                json!(decision.effective_max_output),
+            );
+        }
+
         Ok(Self {
             cache,
             scope,
@@ -327,6 +370,10 @@ impl ResponsesReplay {
             reasoning_context,
             status,
             diagnostic_miss_reason,
+            replay_reset_reason,
+            system_update_count,
+            system_update_bytes,
+            replay_entry_bytes,
             build_meta,
             done_items: Default::default(),
             seen_indices: Default::default(),
@@ -347,7 +394,7 @@ impl ResponsesReplay {
         effective_effort: &Option<String>,
         reasoning_context: &Option<String>,
         wanted_tools: &[Value],
-    ) -> Result<Vec<Value>, &'static str> {
+    ) -> Result<(Vec<Value>, usize, usize), &'static str> {
         let caps = profile.openai_capabilities();
         if entry.identity != profile.identity {
             return Err("reset-identity-changed");
@@ -388,11 +435,39 @@ impl ResponsesReplay {
         }
 
         let mut input = entry.input.clone();
-        if entry.client_system != *client_system || entry.effective_system != *effective_system {
+        let mut next_sys_count = entry.system_update_count;
+        let mut next_sys_bytes = entry.system_update_bytes;
+        let system_changed =
+            entry.client_system != *client_system || entry.effective_system != *effective_system;
+        if system_changed {
             if let Some(sys) = effective_system.as_deref() {
-                input.push(developer_item(&format!(
+                let replacement_text = format!(
                     "The following replaces the earlier application developer instructions for subsequent turns:\n\n{sys}"
-                )));
+                );
+                let added_bytes = replacement_text.len();
+                let max_bytes = profile
+                    .openai_options
+                    .as_deref()
+                    .map(|o| o.system_update_max_bytes)
+                    .unwrap_or(DEFAULT_SYSTEM_UPDATE_MAX_BYTES);
+                let max_count = profile
+                    .openai_options
+                    .as_deref()
+                    .map(|o| o.system_update_max_count)
+                    .unwrap_or(DEFAULT_SYSTEM_UPDATE_MAX_COUNT);
+                let candidate_count = entry.system_update_count.saturating_add(1);
+                let candidate_bytes = entry.system_update_bytes.saturating_add(added_bytes);
+                let cache_pressure =
+                    entry.bytes.saturating_add(added_bytes) > (REPLAY_ENTRY_BYTES * 3 / 4);
+                // Cumulative dynamic system protection: allow normal updates without thrashing,
+                // but cleanly open a fresh continuation segment once cumulative appended system
+                // volume, update count, or cache entry pressure exceeds thresholds.
+                if candidate_bytes > max_bytes || candidate_count > max_count || cache_pressure {
+                    return Err("reset-system-bloat");
+                }
+                next_sys_count = candidate_count;
+                next_sys_bytes = candidate_bytes;
+                input.push(developer_item(&replacement_text));
             }
         }
         if effort_changed {
@@ -437,7 +512,23 @@ impl ResponsesReplay {
                 );
             }
         }
-        Ok(catalog)
+        // If dynamic system appends pushed the replayed wire over the model's effective
+        // max input limit, start a clean segment with the latest system and visible history.
+        if system_changed {
+            let effective_cw = profile.context_window.or(caps.context_window);
+            let effective_max_in = match (caps.max_input_tokens, effective_cw) {
+                (Some(mi), Some(cw)) => Some(mi.min(cw)),
+                (Some(mi), None) => Some(mi),
+                (None, Some(cw)) => Some(cw),
+                (None, None) => None,
+            };
+            if let Some(max_in) = effective_max_in {
+                if estimate_wire_input_tokens(wire) >= max_in {
+                    return Err("reset-system-context-pressure");
+                }
+            }
+        }
+        Ok((catalog, next_sys_count, next_sys_bytes))
     }
 
     fn count_wire(&self) -> Value {
@@ -522,6 +613,8 @@ impl ResponsesReplay {
             effective_system: self.effective_system.clone(),
             identity: self.identity.clone(),
             text_format: self.text_format.clone(),
+            system_update_count: self.system_update_count,
+            system_update_bytes: self.system_update_bytes,
             created: Instant::now(),
             bytes,
         };

@@ -2,6 +2,10 @@ const MAX_MESSAGES_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPSTREAM_SSE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAMED_TOOL_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOTAL_TOOL_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BUFFERED_TOOL_BLOCKS: usize = 256;
+const TOOL_ARGS_SSE_CHUNK_TARGET_BYTES: usize = 16 * 1024;
+const SSE_PING_INTERVAL: Duration = Duration::from_secs(15);
 const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(20);
 const OPENAI_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const OPENAI_DEEP_REASONING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -25,9 +29,34 @@ pub(super) fn openai_response_timeout(profile: &ProviderProfile) -> Duration {
 #[derive(Clone, Debug, Default)]
 pub(super) struct RequestBuildMeta {
     pub(super) structured_output: bool,
+    pub(super) requested_max_tokens: Option<u64>,
+    pub(super) effective_max_output_tokens: Option<u64>,
     pub(super) budget_expanded: bool,
+    pub(super) budget_skipped_small_request: bool,
     pub(super) budget_clamped: bool,
+    pub(super) budget_cancelled_for_context: bool,
+    pub(super) input_near_or_over_limit: bool,
+    pub(super) estimated_input_tokens: Option<u64>,
+    pub(super) long_context_warning: bool,
     pub(super) omitted_sampling_params: bool,
+}
+
+impl RequestBuildMeta {
+    pub(super) fn apply_budget_decision(
+        &mut self,
+        decision: OutputBudgetDecision,
+        estimated_input_tokens: u64,
+    ) {
+        self.requested_max_tokens = Some(decision.requested_max_tokens);
+        self.effective_max_output_tokens = Some(decision.effective_max_output);
+        self.budget_expanded = decision.expanded;
+        self.budget_skipped_small_request = decision.skipped_small_request;
+        self.budget_clamped = decision.clamped_to_model_limit;
+        self.budget_cancelled_for_context = decision.cancelled_for_context;
+        self.input_near_or_over_limit = decision.input_near_or_over_limit;
+        self.estimated_input_tokens = Some(estimated_input_tokens);
+        self.long_context_warning = decision.long_context_warning;
+    }
 }
 
 pub(super) struct AnthropicTool {
@@ -179,6 +208,12 @@ pub(super) fn anthropic_stream_error_event(error_type: &str, message: &str) -> E
     )
 }
 
+pub(super) fn anthropic_ping_event() -> Event {
+    Event::default()
+        .event("ping")
+        .data(r#"{"type":"ping"}"#)
+}
+
 pub(super) fn anthropic_token_count_response(input_tokens: usize, source: &'static str) -> Response {
     let mut response = Json(json!({"input_tokens": input_tokens})).into_response();
     response.headers_mut().insert(
@@ -189,35 +224,42 @@ pub(super) fn anthropic_token_count_response(input_tokens: usize, source: &'stat
 }
 
 pub(super) fn estimate_anthropic_input_tokens(request: &Value) -> usize {
-    fn add_json_string(value: &str, ascii_bytes: &mut usize, non_ascii_bytes: &mut usize) {
-        *ascii_bytes += 2;
+    fn add_json_string(value: &str, ascii_bytes: &mut u64, non_ascii_bytes: &mut u64) {
+        *ascii_bytes = ascii_bytes.saturating_add(2);
         for ch in value.chars() {
             if ch.is_ascii() {
-                *ascii_bytes += match ch {
+                let add = match ch {
                     '"' | '\\' | '\u{0008}' | '\t' | '\n' | '\u{000C}' | '\r' => 2,
                     '\u{0000}'..='\u{001F}' => 6,
                     _ => 1,
                 };
+                *ascii_bytes = ascii_bytes.saturating_add(add);
             } else {
-                *non_ascii_bytes += ch.len_utf8();
+                *non_ascii_bytes = non_ascii_bytes.saturating_add(ch.len_utf8() as u64);
             }
         }
     }
-    fn visit(value: &Value, ascii_bytes: &mut usize, non_ascii_bytes: &mut usize) {
+    fn visit(value: &Value, ascii_bytes: &mut u64, non_ascii_bytes: &mut u64) {
         match value {
-            Value::Null => *ascii_bytes += 4,
-            Value::Bool(true) => *ascii_bytes += 4,
-            Value::Bool(false) => *ascii_bytes += 5,
-            Value::Number(n) => *ascii_bytes += n.to_string().len(),
+            Value::Null => *ascii_bytes = ascii_bytes.saturating_add(4),
+            Value::Bool(true) => *ascii_bytes = ascii_bytes.saturating_add(4),
+            Value::Bool(false) => *ascii_bytes = ascii_bytes.saturating_add(5),
+            Value::Number(n) => {
+                *ascii_bytes = ascii_bytes.saturating_add(n.to_string().len() as u64)
+            }
             Value::String(s) => add_json_string(s, ascii_bytes, non_ascii_bytes),
             Value::Array(items) => {
-                *ascii_bytes += 2 + items.len().saturating_sub(1);
+                *ascii_bytes =
+                    ascii_bytes.saturating_add(2u64.saturating_add(items.len().saturating_sub(1) as u64));
                 for item in items {
                     visit(item, ascii_bytes, non_ascii_bytes);
                 }
             }
             Value::Object(map) => {
-                *ascii_bytes += 2 + map.len().saturating_sub(1) + map.len();
+                *ascii_bytes = ascii_bytes.saturating_add(
+                    2u64.saturating_add(map.len().saturating_sub(1) as u64)
+                        .saturating_add(map.len() as u64),
+                );
                 for (k, v) in map {
                     add_json_string(k, ascii_bytes, non_ascii_bytes);
                     visit(v, ascii_bytes, non_ascii_bytes);
@@ -225,9 +267,118 @@ pub(super) fn estimate_anthropic_input_tokens(request: &Value) -> usize {
             }
         }
     }
-    let (mut ascii_bytes, mut non_ascii_bytes) = (0usize, 0usize);
+    let (mut ascii_bytes, mut non_ascii_bytes) = (0u64, 0u64);
     visit(request, &mut ascii_bytes, &mut non_ascii_bytes);
-    (ascii_bytes.div_ceil(4) + non_ascii_bytes.div_ceil(2)).max(1)
+    let total = ascii_bytes
+        .div_ceil(4)
+        .saturating_add(non_ascii_bytes.div_ceil(2))
+        .max(1);
+    usize::try_from(total).unwrap_or(usize::MAX)
+}
+
+/// Conservative local input-token estimate over the FINAL outgoing OpenAI wire payload
+/// (Responses or Chat Completions).
+///
+/// Unlike naive byte counting:
+/// - Does NOT equate opaque `reasoning.encrypted_content` ciphertext length to real model tokens
+///   (counts a modest structural overhead + any visible `summary` text instead).
+/// - Does NOT count megabytes of base64 image data URIs as text tokens (uses a fixed conservative
+///   per-image estimate instead).
+/// - Covers replayed history, dynamic developer updates, `configuration_update`,
+///   `additional_tools`, tool catalog, tool calls/results, and Structured Outputs schemas.
+pub(super) fn estimate_wire_input_tokens(wire: &Value) -> u64 {
+    const ENCRYPTED_REASONING_ITEM_OVERHEAD_TOKENS: u64 = 64;
+    const INLINE_IMAGE_ESTIMATE_TOKENS: u64 = 1_024;
+
+    fn add_str(s: &str, ascii_bytes: &mut u64, non_ascii_bytes: &mut u64) {
+        *ascii_bytes = ascii_bytes.saturating_add(2);
+        for ch in s.chars() {
+            if ch.is_ascii() {
+                let add = match ch {
+                    '"' | '\\' | '\u{0008}' | '\t' | '\n' | '\u{000C}' | '\r' => 2,
+                    '\u{0000}'..='\u{001F}' => 6,
+                    _ => 1,
+                };
+                *ascii_bytes = ascii_bytes.saturating_add(add);
+            } else {
+                *non_ascii_bytes = non_ascii_bytes.saturating_add(ch.len_utf8() as u64);
+            }
+        }
+    }
+
+    fn visit(
+        value: &Value,
+        ascii_bytes: &mut u64,
+        non_ascii_bytes: &mut u64,
+        fixed_tokens: &mut u64,
+    ) {
+        match value {
+            Value::Null => *ascii_bytes = ascii_bytes.saturating_add(4),
+            Value::Bool(true) => *ascii_bytes = ascii_bytes.saturating_add(4),
+            Value::Bool(false) => *ascii_bytes = ascii_bytes.saturating_add(5),
+            Value::Number(n) => {
+                *ascii_bytes = ascii_bytes.saturating_add(n.to_string().len() as u64)
+            }
+            Value::String(s) => {
+                if s.starts_with("data:image/") && s.contains(";base64,") {
+                    *fixed_tokens = fixed_tokens.saturating_add(INLINE_IMAGE_ESTIMATE_TOKENS);
+                } else {
+                    add_str(s, ascii_bytes, non_ascii_bytes);
+                }
+            }
+            Value::Array(items) => {
+                *ascii_bytes = ascii_bytes
+                    .saturating_add(2u64.saturating_add(items.len().saturating_sub(1) as u64));
+                for item in items {
+                    visit(item, ascii_bytes, non_ascii_bytes, fixed_tokens);
+                }
+            }
+            Value::Object(map) => {
+                // Opaque encrypted reasoning items: do NOT count ciphertext length as tokens.
+                if map.get("type").and_then(Value::as_str) == Some("reasoning") {
+                    *fixed_tokens =
+                        fixed_tokens.saturating_add(ENCRYPTED_REASONING_ITEM_OVERHEAD_TOKENS);
+                    if let Some(summary) = map.get("summary") {
+                        visit(summary, ascii_bytes, non_ascii_bytes, fixed_tokens);
+                    }
+                    return;
+                }
+                *ascii_bytes = ascii_bytes.saturating_add(
+                    2u64.saturating_add(map.len().saturating_sub(1) as u64)
+                        .saturating_add(map.len() as u64),
+                );
+                for (k, v) in map {
+                    if k == "encrypted_content" {
+                        *fixed_tokens =
+                            fixed_tokens.saturating_add(ENCRYPTED_REASONING_ITEM_OVERHEAD_TOKENS);
+                        continue;
+                    }
+                    add_str(k, ascii_bytes, non_ascii_bytes);
+                    visit(v, ascii_bytes, non_ascii_bytes, fixed_tokens);
+                }
+            }
+        }
+    }
+
+    let (mut ascii_bytes, mut non_ascii_bytes, mut fixed_tokens) = (0u64, 0u64, 0u64);
+    for key in [
+        "instructions",
+        "input",
+        "messages",
+        "tools",
+        "tool_choice",
+        "text",
+        "response_format",
+    ] {
+        if let Some(v) = wire.get(key) {
+            visit(v, &mut ascii_bytes, &mut non_ascii_bytes, &mut fixed_tokens);
+        }
+    }
+    ascii_bytes
+        .div_ceil(4)
+        .saturating_add(non_ascii_bytes.div_ceil(2))
+        .saturating_add(fixed_tokens)
+        .max(1)
 }
 
 pub(super) async fn read_response_bytes_limited_with_timeout(
@@ -495,32 +646,231 @@ pub(super) fn validate_unsupported_top_level_fields(
     Ok(())
 }
 
+/// Strictly parses an upstream tool call `arguments` string into a JSON object.
+///
+/// Explicitly distinguishes `"{}"` (valid empty JSON object) from empty or
+/// whitespace-only strings, which MUST NOT be fabricated into `{}`.
 pub(super) fn parse_tool_arguments_object(raw: &str) -> Result<Value, String> {
     let trimmed = raw.trim();
-    let input = if trimmed.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str::<Value>(trimmed)
-            .map_err(|err| format!("Upstream returned invalid tool arguments JSON: {err}"))?
-    };
+    if trimmed.is_empty() {
+        return Err(
+            "Upstream tool call 'arguments' is empty or whitespace-only; refusing to fabricate '{}'"
+                .to_string(),
+        );
+    }
+    let input = serde_json::from_str::<Value>(trimmed)
+        .map_err(|err| format!("Upstream returned invalid tool arguments JSON: {err}"))?;
     if !input.is_object() {
         return Err("Upstream tool arguments JSON must be an object".to_string());
     }
     Ok(input)
 }
 
-pub(super) fn append_bounded_arguments(target: &mut String, fragment: &str) -> Result<(), String> {
-    if target
-        .len()
-        .checked_add(fragment.len())
+/// Strictly validates the raw JSON value of an upstream tool call's `arguments` field,
+/// distinguishing missing, `null`, non-string, empty/whitespace, malformed JSON,
+/// and non-object JSON before accepting valid object JSON (including explicit `"{}"`).
+pub(super) fn parse_tool_arguments_value(raw: Option<&Value>) -> Result<(&str, Value), String> {
+    let value = raw.ok_or_else(|| "Upstream tool call is missing 'arguments' field".to_string())?;
+    if value.is_null() {
+        return Err("Upstream tool call 'arguments' is null".to_string());
+    }
+    let raw_str = value
+        .as_str()
+        .ok_or_else(|| "Upstream tool call 'arguments' must be a JSON string".to_string())?;
+    let parsed = parse_tool_arguments_object(raw_str)?;
+    Ok((raw_str, parsed))
+}
+
+pub(super) fn check_tool_argument_size_budget(
+    tool_len: usize,
+    request_total_bytes: &mut usize,
+    added_bytes: usize,
+) -> Result<(), String> {
+    if tool_len
+        .checked_add(added_bytes)
         .is_none_or(|len| len > MAX_STREAMED_TOOL_ARGUMENT_BYTES)
     {
         return Err(format!(
-            "Streamed tool arguments exceed {MAX_STREAMED_TOOL_ARGUMENT_BYTES} bytes"
+            "Tool arguments exceed per-tool limit of {MAX_STREAMED_TOOL_ARGUMENT_BYTES} bytes"
         ));
     }
+    let next_total = request_total_bytes
+        .checked_add(added_bytes)
+        .filter(|len| *len <= MAX_TOTAL_TOOL_ARGUMENT_BYTES)
+        .ok_or_else(|| {
+            format!(
+                "Cumulative tool arguments exceed request limit of {MAX_TOTAL_TOOL_ARGUMENT_BYTES} bytes"
+            )
+        })?;
+    *request_total_bytes = next_total;
+    Ok(())
+}
+
+pub(super) fn append_bounded_tool_arguments(
+    target: &mut String,
+    request_total_bytes: &mut usize,
+    fragment: &str,
+) -> Result<(), String> {
+    if fragment.is_empty() {
+        return Ok(());
+    }
+    check_tool_argument_size_budget(target.len(), request_total_bytes, fragment.len())?;
     target.push_str(fragment);
     Ok(())
+}
+
+#[inline]
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{0008}' | '\u{000C}' | '\n' | '\r' | '\t' => 2,
+        '\u{0000}'..='\u{001F}' => 6,
+        _ => ch.len_utf8(),
+    }
+}
+
+/// Returns the end byte offset (guaranteed on a UTF-8 char boundary, `> start`)
+/// for the next `input_json_delta` chunk of `raw[start..]`, keeping the outer
+/// JSON-escaped `partial_json` payload within `target_encoded_bytes`.
+pub(super) fn next_tool_arg_chunk_end(
+    raw: &str,
+    start: usize,
+    target_encoded_bytes: usize,
+) -> usize {
+    let slice = &raw[start..];
+    if slice.is_empty() {
+        return start;
+    }
+    let budget = target_encoded_bytes.max(16);
+    let mut encoded = 0usize;
+    for (rel_idx, ch) in slice.char_indices() {
+        let ch_encoded = json_escaped_char_len(ch);
+        if encoded.saturating_add(ch_encoded) > budget && rel_idx > 0 {
+            return start + rel_idx;
+        }
+        encoded = encoded.saturating_add(ch_encoded);
+    }
+    raw.len()
+}
+
+pub(super) struct PendingToolCall {
+    pub(super) anthropic_index: usize,
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) args: String,
+    pub(super) offset: usize,
+    pub(super) started: bool,
+}
+
+/// Lazily emits validated tool calls (`content_block_start`, chunked `input_json_delta`,
+/// `content_block_stop`) followed by terminal events (`message_delta`, `message_stop`)
+/// one SSE `Event` at a time so large tool batches do not multiply peak memory.
+#[derive(Default)]
+pub(super) struct PendingToolEmitter {
+    tools: VecDeque<PendingToolCall>,
+    terminal_events: VecDeque<Event>,
+}
+
+#[derive(serde::Serialize)]
+struct InputJsonDeltaBody<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    partial_json: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ContentBlockDeltaPayload<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: usize,
+    delta: InputJsonDeltaBody<'a>,
+}
+
+impl PendingToolEmitter {
+    pub(super) fn push_tool(&mut self, anthropic_index: usize, id: String, name: String, args: String) {
+        self.tools.push_back(PendingToolCall {
+            anthropic_index,
+            id,
+            name,
+            args,
+            offset: 0,
+            started: false,
+        });
+    }
+
+    pub(super) fn push_terminal_event(&mut self, event: Event) {
+        self.terminal_events.push_back(event);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.tools.is_empty() && self.terminal_events.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.tools.clear();
+        self.terminal_events.clear();
+    }
+
+    pub(super) fn next_event(&mut self) -> Result<Option<Event>, String> {
+        if let Some(front) = self.tools.front_mut() {
+            if !front.started {
+                front.started = true;
+                let event = Event::default()
+                    .event("content_block_start")
+                    .json_data(json!({
+                        "type": "content_block_start",
+                        "index": front.anthropic_index,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": front.id,
+                            "name": front.name,
+                            "input": {}
+                        }
+                    }))
+                    .map_err(|err| err.to_string())?;
+                return Ok(Some(event));
+            }
+            if front.offset < front.args.len() {
+                let end = next_tool_arg_chunk_end(
+                    &front.args,
+                    front.offset,
+                    TOOL_ARGS_SSE_CHUNK_TARGET_BYTES,
+                );
+                let chunk = &front.args[front.offset..end];
+                front.offset = end;
+                let payload = ContentBlockDeltaPayload {
+                    kind: "content_block_delta",
+                    index: front.anthropic_index,
+                    delta: InputJsonDeltaBody {
+                        kind: "input_json_delta",
+                        partial_json: chunk,
+                    },
+                };
+                let event = Event::default()
+                    .event("content_block_delta")
+                    .json_data(&payload)
+                    .map_err(|err| err.to_string())?;
+                return Ok(Some(event));
+            }
+            let finished = self.tools.pop_front().unwrap();
+            let idx = finished.anthropic_index;
+            // Drop `finished.args` immediately after closing the block to release memory.
+            drop(finished);
+            let event = Event::default()
+                .event("content_block_stop")
+                .json_data(json!({"type": "content_block_stop", "index": idx}))
+                .map_err(|err| err.to_string())?;
+            return Ok(Some(event));
+        }
+        Ok(self.terminal_events.pop_front())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn drain_into(&mut self, out: &mut Vec<Event>) -> Result<(), String> {
+        while let Some(event) = self.next_event()? {
+            out.push(event);
+        }
+        Ok(())
+    }
 }
 
 /// Byte-accurate incremental SSE frame decoder.

@@ -61,6 +61,16 @@ fn provider_profile_json(p: &ProviderProfile, active_file: &str) -> Value {
     } else {
         Value::Null
     };
+    let identity_override_mode = match p.runtime_identity_override {
+        None => "inherit",
+        Some(true) => "force_on",
+        Some(false) => "force_off",
+    };
+    let identity_override_source = if p.runtime_identity_override.is_some() {
+        "runtime_override"
+    } else {
+        "profile"
+    };
     json!({
         "file": p.file_name,
         "name": p.display_name,
@@ -75,6 +85,9 @@ fn provider_profile_json(p: &ProviderProfile, active_file: &str) -> Value {
         "identity": p.identity,
         "identity_override": p.identity.is_some(),
         "identity_override_default": p.default_identity.is_some(),
+        "identity_override_runtime": p.runtime_identity_override,
+        "identity_override_mode": identity_override_mode,
+        "identity_override_source": identity_override_source,
         "context_window": p.effective_context_window(),
         "capabilities": capabilities,
         "active": !active_file.is_empty() && p.file_name == active_file
@@ -98,11 +111,12 @@ async fn admin_status(State(state): State<Arc<AppState>>) -> Json<Value> {
         let profile = if routing.active_file.is_empty() {
             None
         } else {
-            routing
-                .profiles
-                .iter()
-                .find(|p| p.file_name == routing.active_file)
-                .cloned()
+            match find_profile_by_name(&routing.profiles, &routing.active_file) {
+                ProfileNameMatch::Exact(p) | ProfileNameMatch::CaseInsensitiveUnique(p) => {
+                    Some(p.clone())
+                }
+                ProfileNameMatch::Ambiguous | ProfileNameMatch::NotFound => None,
+            }
         };
         let active_issue = routing.active_issue.as_ref().map(ActiveProfileIssue::to_json);
         let failed_profiles = routing
@@ -174,14 +188,20 @@ async fn admin_set_active_profile(
             .into_response();
     };
     let _transition = state.admin_state_lock.lock().await;
-    let profile = state
-        .routing
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .profiles
-        .iter()
-        .find(|p| p.file_name == file)
-        .cloned();
+    let profile = {
+        let routing = state.routing.read().unwrap_or_else(|p| p.into_inner());
+        match find_profile_by_name(&routing.profiles, file) {
+            ProfileNameMatch::Exact(p) | ProfileNameMatch::CaseInsensitiveUnique(p) => Some(p.clone()),
+            ProfileNameMatch::Ambiguous => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "Ambiguous profile filename match"})),
+                )
+                    .into_response();
+            }
+            ProfileNameMatch::NotFound => None,
+        }
+    };
     let Some(profile) = profile else {
         return (
             StatusCode::NOT_FOUND,
@@ -189,16 +209,27 @@ async fn admin_set_active_profile(
         )
             .into_response();
     };
-    if let Err(e) = persist_selection(&state, file, true).await {
+    let canonical_file = profile.file_name.clone();
+    if let Err(e) = persist_selection(&state, &canonical_file, true).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))).into_response();
     }
     {
         let mut routing = state.routing.write().unwrap_or_else(|p| p.into_inner());
-        routing.active_file = file.into();
+        routing.active_file = canonical_file.clone();
         routing.active_issue = None;
     }
-    Json(json!({"status":"ok","active_profile":provider_profile_json(&profile,file)}))
+    Json(json!({"status":"ok","active_profile":provider_profile_json(&profile,&canonical_file)}))
         .into_response()
+}
+
+fn split_profile_reload_error(error: &str) -> (Option<String>, String) {
+    let safe = sanitize_profile_error_message(error);
+    if let Some(rest) = safe.strip_prefix("Profile '") {
+        if let Some((file, detail)) = rest.split_once("': ") {
+            return (Some(file.to_owned()), detail.to_owned());
+        }
+    }
+    (None, safe)
 }
 
 async fn admin_reload_profiles(State(state): State<Arc<AppState>>) -> Response {
@@ -219,7 +250,23 @@ async fn admin_reload_profiles(State(state): State<Arc<AppState>>) -> Response {
     .await
     {
         Ok(Ok(result)) => result,
-        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
+        Ok(Err(e)) => {
+            let safe_error = sanitize_profile_error_message(&e);
+            let (failed_file, reason) = split_profile_reload_error(&safe_error);
+            let current = active_provider_profile(&state);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": safe_error,
+                    "failed_file": failed_file,
+                    "reason": reason,
+                    "current_active_profile": current.as_ref().map(|p| &p.file_name),
+                    "current_active_model": current.as_ref().map(|p| &p.model),
+                    "remediation": "Fix the invalid configuration file or set \"enabled\": false, then reload again. Existing active routing remains unchanged."
+                })),
+            )
+                .into_response();
+        }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     if restore.should_persist_initial_selection && !restore.active_file.is_empty() {
@@ -254,28 +301,54 @@ async fn admin_set_identity_override(
         )
             .into_response();
     };
-    let enabled = match request.get("enabled") {
-        Some(Value::Bool(v)) => Some(*v),
-        Some(Value::Null) => None,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Field 'enabled' must be a boolean or null"})),
-            )
-                .into_response()
+    let enabled = if let Some(mode) = request.get("mode").and_then(Value::as_str) {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "inherit" | "default" => None,
+            "force_on" | "on" | "true" => Some(true),
+            "force_off" | "off" | "false" => Some(false),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Field 'mode' must be 'inherit', 'force_on', or 'force_off'"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        match request.get("enabled") {
+            Some(Value::Bool(v)) => Some(*v),
+            Some(Value::Null) => None,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Field 'enabled' must be a boolean or null (or provide 'mode': 'inherit'|'force_on'|'force_off')"})),
+                )
+                    .into_response();
+            }
         }
     };
     let _transition = state.admin_state_lock.lock().await;
     let key = {
         let routing = state.routing.read().unwrap_or_else(|e| e.into_inner());
-        let Some(profile) = routing.profiles.iter().find(|p| p.file_name == file) else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "Unknown native profile"})),
-            )
-                .into_response();
-        };
-        profile.file_name.clone()
+        match find_profile_by_name(&routing.profiles, file) {
+            ProfileNameMatch::Exact(profile) | ProfileNameMatch::CaseInsensitiveUnique(profile) => {
+                profile.file_name.clone()
+            }
+            ProfileNameMatch::Ambiguous => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "Ambiguous profile filename match"})),
+                )
+                    .into_response();
+            }
+            ProfileNameMatch::NotFound => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": "Unknown native profile"})),
+                )
+                    .into_response();
+            }
+        }
     };
     let path = state.bridge_state_path.clone();
     let persist_key = key.clone();
@@ -294,6 +367,7 @@ async fn admin_set_identity_override(
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .ok_or("Invalid persisted identity_overrides")?;
+        remove_state_map_case_variants(overrides, &persist_key);
         if let Some(flag) = enabled {
             overrides.insert(persist_key, json!(flag));
         } else {
@@ -313,7 +387,7 @@ async fn admin_set_identity_override(
     }
     let mut routing = state.routing.write().unwrap_or_else(|e| e.into_inner());
     let active_file = routing.active_file.clone();
-    let Some(profile) = routing.profiles.iter_mut().find(|p| p.file_name == key) else {
+    let Some(profile) = find_profile_mut_by_name(&mut routing.profiles, &key) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "Unknown native profile"})),
@@ -357,8 +431,14 @@ async fn set_profile_effort(state: &AppState, file: Option<&str>, value: &Value)
     let (protocol, key, has_default_effort) = {
         let routing = state.routing.read().unwrap_or_else(|e| e.into_inner());
         let selected_file = file.unwrap_or(&routing.active_file);
-        let Some(p) = routing.profiles.iter().find(|p| p.file_name == selected_file) else {
-            return (StatusCode::NOT_FOUND, Json(json!({"error":"Unknown native profile"}))).into_response();
+        let p = match find_profile_by_name(&routing.profiles, selected_file) {
+            ProfileNameMatch::Exact(p) | ProfileNameMatch::CaseInsensitiveUnique(p) => p,
+            ProfileNameMatch::Ambiguous => {
+                return (StatusCode::CONFLICT, Json(json!({"error":"Ambiguous profile filename match"}))).into_response();
+            }
+            ProfileNameMatch::NotFound => {
+                return (StatusCode::NOT_FOUND, Json(json!({"error":"Unknown native profile"}))).into_response();
+            }
         };
         if p.protocol == Protocol::Gemini && gemini_messages::thinking_locked(p) {
             return (StatusCode::BAD_REQUEST, Json(json!({"error":"Gemini thinking level is locked by the profile"}))).into_response();
@@ -412,6 +492,7 @@ async fn set_profile_effort(state: &AppState, file: Option<&str>, value: &Value)
                     .or_insert_with(|| json!({}))
                     .as_object_mut()
                     .ok_or("Invalid persisted reasoning efforts")?;
+                remove_state_map_case_variants(efforts, &persist_key);
                 if let Some(value) = selected {
                     efforts.insert(persist_key, json!(value));
                 } else {
@@ -844,14 +925,20 @@ async fn admin_profile_test(
         )
             .into_response();
     };
-    let profile = state
-        .routing
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .profiles
-        .iter()
-        .find(|p| p.file_name == file)
-        .cloned();
+    let profile = {
+        let routing = state.routing.read().unwrap_or_else(|p| p.into_inner());
+        match find_profile_by_name(&routing.profiles, file) {
+            ProfileNameMatch::Exact(p) | ProfileNameMatch::CaseInsensitiveUnique(p) => Some(p.clone()),
+            ProfileNameMatch::Ambiguous => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "Ambiguous profile filename match"})),
+                )
+                    .into_response();
+            }
+            ProfileNameMatch::NotFound => None,
+        }
+    };
     let Some(profile) = profile else {
         return (
             StatusCode::NOT_FOUND,
@@ -859,6 +946,7 @@ async fn admin_profile_test(
         )
             .into_response();
     };
+    let canonical_file = profile.file_name.clone();
     let generate_path = format!(
         "/v1beta/models/{}:generateContent",
         profile.model.trim_start_matches("models/")
@@ -963,7 +1051,7 @@ async fn admin_profile_test(
         Ok(preview) => Json(json!({
             "status": "ok",
             "mode": "basic",
-            "file": file,
+            "file": canonical_file,
             "model": profile.model,
             "response_model": response_model,
             "model_match": model_match,
@@ -982,7 +1070,7 @@ async fn admin_profile_test(
         Err((stage, message)) => Json(json!({
             "status": "error",
             "mode": "basic",
-            "file": file,
+            "file": canonical_file,
             "model": profile.model,
             "response_model": response_model,
             "model_match": model_match,
@@ -1000,6 +1088,21 @@ async fn admin_profile_test(
             }
         }))
         .into_response(),
+    }
+}
+
+struct DeepProbeGuard {
+    state: Arc<AppState>,
+    key: String,
+}
+
+impl Drop for DeepProbeGuard {
+    fn drop(&mut self) {
+        self.state
+            .deep_probe_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -1028,14 +1131,20 @@ async fn admin_profile_deep_test(
         )
             .into_response();
     }
-    let profile = state
-        .routing
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .profiles
-        .iter()
-        .find(|p| p.file_name == file)
-        .cloned();
+    let profile = {
+        let routing = state.routing.read().unwrap_or_else(|p| p.into_inner());
+        match find_profile_by_name(&routing.profiles, file) {
+            ProfileNameMatch::Exact(p) | ProfileNameMatch::CaseInsensitiveUnique(p) => Some(p.clone()),
+            ProfileNameMatch::Ambiguous => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "Ambiguous profile filename match"})),
+                )
+                    .into_response();
+            }
+            ProfileNameMatch::NotFound => None,
+        }
+    };
     let Some(profile) = profile else {
         return (
             StatusCode::NOT_FOUND,
@@ -1057,6 +1166,32 @@ async fn admin_profile_deep_test(
         )
             .into_response();
     }
+    let guard_key = profile.file_name.to_ascii_lowercase();
+    {
+        let mut active = state
+            .deep_probe_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !active.insert(guard_key.clone()) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "status": "error",
+                    "mode": "deep",
+                    "file": profile.file_name,
+                    "error": {
+                        "stage": "request",
+                        "message": "A deep compatibility test is already running for this profile; wait for it to finish before starting another."
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+    let _guard = DeepProbeGuard {
+        state: state.clone(),
+        key: guard_key,
+    };
     let report = openai_messages::run_deep_compatibility_probe(&profile, &state).await;
     Json(report).into_response()
 }

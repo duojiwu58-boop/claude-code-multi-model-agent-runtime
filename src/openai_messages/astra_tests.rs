@@ -180,6 +180,7 @@ async fn p0_failed_or_missing_active_profile_never_fails_over_and_recovers_on_ex
             listen,
             gemini_proxy: None,
             admin_state_lock: Default::default(),
+            deep_probe_in_flight: Default::default(),
         });
         let (bridge_addr, bridge_task) = start_router(native_router(state.clone())).await;
         let base = format!("http://{bridge_addr}");
@@ -569,6 +570,7 @@ async fn p1_identity_override_resets_continuation_when_client_system_removed_or_
         listen: "127.0.0.1:18787".parse().unwrap(),
         gemini_proxy: None,
         admin_state_lock: Default::default(),
+            deep_probe_in_flight: Default::default(),
     });
     let (bridge_addr, bridge_task) = start_router(native_router(state.clone())).await;
     let base = format!("http://{bridge_addr}");
@@ -1172,6 +1174,7 @@ async fn p2_diagnostics_privacy_and_deep_compatibility_probe_isolation() {
         listen: "127.0.0.1:18787".parse().unwrap(),
         gemini_proxy: None,
         admin_state_lock: Default::default(),
+            deep_probe_in_flight: Default::default(),
     });
     let (bridge_addr, bridge_task) = start_router(native_router(state.clone())).await;
     let base = format!("http://{bridge_addr}");
@@ -1268,7 +1271,7 @@ async fn p2_diagnostics_privacy_and_deep_compatibility_probe_isolation() {
         .unwrap();
     assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
 
-    // Deep probe passes all 5 checks and does NOT pollute production continuation cache.
+    // Deep probe passes all 8 checks and does NOT pollute production continuation cache.
     let cache_len_before = state.openai_continuations.read().unwrap().entries.len();
     let deep: Value = client
         .post(format!("{base}/admin/profiles/deep-test"))
@@ -1281,8 +1284,12 @@ async fn p2_diagnostics_privacy_and_deep_compatibility_probe_isolation() {
         .await
         .unwrap();
     assert_eq!(deep["status"], "ok", "deep probe failed: {deep}");
-    assert_eq!(deep["summary"]["passed"], 5);
+    assert_eq!(deep["base_probe_effort"], "low");
+    assert_eq!(deep["effective_reasoning_effort"], "max");
+    assert_eq!(deep["summary"]["passed"], 8);
+    assert_eq!(deep["summary"]["degraded"], 0);
     assert_eq!(deep["summary"]["failed"], 0);
+    assert_eq!(deep["summary"]["unverified"], 0);
     assert_eq!(
         state.openai_continuations.read().unwrap().entries.len(),
         cache_len_before,
@@ -1462,6 +1469,7 @@ async fn p2_native_openai_passthrough_preserves_caller_effort_and_identity_toggl
         listen,
         gemini_proxy: None,
         admin_state_lock: Default::default(),
+            deep_probe_in_flight: Default::default(),
     });
     let (bridge_addr, bridge_task) = start_router(native_router(state.clone())).await;
     let base = format!("http://{bridge_addr}");

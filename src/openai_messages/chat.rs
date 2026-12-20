@@ -72,20 +72,7 @@ pub(super) fn build_chat_request_with_meta(
                 .as_u64()
                 .filter(|v| *v > 0)
                 .ok_or_else(|| "Field 'max_tokens' must be a positive integer".to_string())?;
-            let est_input = estimate_anthropic_input_tokens(request) as u64;
-            let decision = resolve_output_budget(
-                limit,
-                profile,
-                &caps,
-                profile.effective_openai_effort(),
-                est_input,
-            )?;
-            meta.budget_expanded = decision.expanded;
-            meta.budget_clamped = decision.clamped_to_model_limit;
-            body.insert(
-                "max_completion_tokens".into(),
-                json!(decision.effective_max_output),
-            );
+            meta.requested_max_tokens = Some(limit);
         }
     }
     if let Some(temp) = request.get("temperature").filter(|v| !v.is_null()) {
@@ -159,7 +146,28 @@ pub(super) fn build_chat_request_with_meta(
         body.insert("parallel_tool_calls".into(), json!(!disable));
     }
 
-    Ok((Value::Object(body), meta))
+    let mut wire = Value::Object(body);
+    let est_input = estimate_wire_input_tokens(&wire);
+    meta.estimated_input_tokens = Some(est_input);
+    meta.long_context_warning = caps
+        .long_context_threshold
+        .is_some_and(|threshold| est_input > threshold);
+    if let Some(limit) = meta.requested_max_tokens {
+        let decision = resolve_output_budget(
+            limit,
+            profile,
+            &caps,
+            profile.effective_openai_effort(),
+            est_input,
+        )?;
+        meta.apply_budget_decision(decision, est_input);
+        wire.as_object_mut().unwrap().insert(
+            "max_completion_tokens".into(),
+            json!(decision.effective_max_output),
+        );
+    }
+
+    Ok((wire, meta))
 }
 
 fn translate_user_message_for_chat(
@@ -405,9 +413,9 @@ fn translate_assistant_message_for_chat(
 
 fn map_chat_stop_reason(finish_reason: Option<&str>, has_tool_use: bool, refused: bool) -> &'static str {
     match finish_reason {
-        Some("tool_calls" | "function_call") => "tool_use",
         Some("length") => "max_tokens",
         Some("content_filter") => "refusal",
+        Some("tool_calls" | "function_call") if has_tool_use => "tool_use",
         _ if refused => "refusal",
         _ if has_tool_use => "tool_use",
         _ => "end_turn",
@@ -502,56 +510,49 @@ pub(super) fn translate_chat_response_detailed(
 
     let mut pending_tools = Vec::new();
     let mut saw_truncated_tool = false;
+    let mut total_tool_arg_bytes = 0usize;
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for call in tool_calls {
-            let id = call
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
-            let function = call.get("function").and_then(Value::as_object);
-            let name = function
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            if function.is_none() || name.is_none() {
-                if is_truncated {
-                    saw_truncated_tool = true;
-                    continue;
-                }
-                if function.is_none() {
-                    return Err("Upstream tool_call is missing 'function' object".to_string());
-                }
-                return Err("Upstream tool_call is missing 'function.name'".to_string());
+        if is_truncated {
+            // Strict safety policy (P0-2): on finish_reason=length or content_filter,
+            // discard the entire tool batch even if individual calls appear valid.
+            if !tool_calls.is_empty() {
+                saw_truncated_tool = true;
             }
-            let function = function.unwrap();
-            let name = name.unwrap();
-            let args_raw = function
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            match parse_tool_arguments_object(args_raw) {
-                Ok(input) => {
-                    pending_tools.push(json!({
-                        "type": "tool_use",
-                        "id": id,
-                        "name": name,
-                        "input": input
-                    }));
-                }
-                Err(err) => {
-                    if is_truncated {
-                        saw_truncated_tool = true;
-                    } else {
-                        return Err(err);
-                    }
-                }
+        } else {
+            if tool_calls.len() > MAX_BUFFERED_TOOL_BLOCKS {
+                return Err(format!(
+                    "Upstream Chat Completions returned more than {MAX_BUFFERED_TOOL_BLOCKS} tool calls"
+                ));
+            }
+            for call in tool_calls {
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
+                let function = call
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| "Upstream tool_call is missing 'function' object".to_string())?;
+                let name = function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Upstream tool_call is missing 'function.name'".to_string())?;
+                let (raw_args, input) = parse_tool_arguments_value(function.get("arguments"))?;
+                check_tool_argument_size_budget(0, &mut total_tool_arg_bytes, raw_args.len())?;
+                pending_tools.push(json!({
+                    "type": "tool_use",
+                    "id": id,
+                    "name": name,
+                    "input": input
+                }));
             }
         }
     }
 
-    let tool_call_count = if is_truncated && saw_truncated_tool {
+    let tool_call_count = if is_truncated {
         0
     } else {
         let count = pending_tools.len();
@@ -609,6 +610,8 @@ struct OpenChatToolBlock {
     id: Option<String>,
     name: Option<String>,
     accumulated_args: String,
+    args_present: bool,
+    args_was_null: bool,
     order_seq: usize,
 }
 
@@ -620,6 +623,8 @@ pub(super) struct ChatStreamTranslator {
     next_tool_order: usize,
     open_text_index: Option<usize>,
     tool_blocks: IndexMap<usize, OpenChatToolBlock>,
+    total_tool_arg_bytes: usize,
+    pending_emitter: PendingToolEmitter,
     finish_reason: Option<String>,
     usage: Option<Value>,
     saw_refusal: bool,
@@ -645,6 +650,8 @@ impl ChatStreamTranslator {
             next_tool_order: 0,
             open_text_index: None,
             tool_blocks: IndexMap::new(),
+            total_tool_arg_bytes: 0,
+            pending_emitter: PendingToolEmitter::default(),
             finish_reason: None,
             usage: None,
             saw_refusal: false,
@@ -659,6 +666,14 @@ impl ChatStreamTranslator {
             finished: false,
             errored: false,
         }
+    }
+
+    pub(super) fn next_pending_event(&mut self) -> Result<Option<Event>, String> {
+        self.pending_emitter.next_event()
+    }
+
+    pub(super) fn has_pending_events(&self) -> bool {
+        !self.pending_emitter.is_empty()
     }
 
     pub(super) fn start_events(&self) -> Result<Vec<Event>, String> {
@@ -686,7 +701,14 @@ impl ChatStreamTranslator {
         Ok(events)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn process_frame(&mut self, frame: &SseFrame) -> Result<Vec<Event>, String> {
+        let mut events = self.process_frame_lazy(frame)?;
+        self.pending_emitter.drain_into(&mut events)?;
+        Ok(events)
+    }
+
+    pub(super) fn process_frame_lazy(&mut self, frame: &SseFrame) -> Result<Vec<Event>, String> {
         if self.finished || self.errored {
             return Ok(Vec::new());
         }
@@ -695,7 +717,7 @@ impl ChatStreamTranslator {
             return Ok(Vec::new());
         }
         if payload == "[DONE]" {
-            return self.finalize();
+            return self.finalize_lazy();
         }
         let chunk: Value = serde_json::from_str(payload)
             .map_err(|err| format!("Invalid JSON in upstream Chat Completions SSE chunk: {err}"))?;
@@ -713,6 +735,9 @@ impl ChatStreamTranslator {
         }
         if chunk.get("error").is_some_and(|v| !v.is_null()) {
             self.errored = true;
+            self.tool_blocks.clear();
+            self.pending_emitter.clear();
+            self.total_tool_arg_bytes = 0;
             return Err(safe_error_message(&chunk));
         }
         if let Some(usage) = chunk.get("usage").filter(|v| v.is_object()) {
@@ -728,128 +753,218 @@ impl ChatStreamTranslator {
 
         let mut events = Vec::new();
         let choice = &choices[0];
-        if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
-            for key in ["content", "refusal"] {
-                let Some(text) = delta
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                self.saw_refusal |= key == "refusal";
-                if self.first_text_ms.is_none() {
-                    self.first_text_ms = Some(self.started_at.elapsed().as_millis() as u64);
-                }
-                self.emitted_visible_text = true;
-                let index = match self.open_text_index {
-                    Some(idx) => idx,
-                    None => {
-                        let idx = self.next_content_index;
-                        self.next_content_index += 1;
-                        self.open_text_index = Some(idx);
-                        push_anthropic_event(
-                            &mut events,
-                            "content_block_start",
-                            json!({
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": {"type": "text", "text": ""}
-                            }),
-                        )?;
-                        idx
+        let res: Result<(), String> = (|| {
+            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                for key in ["content", "refusal"] {
+                    let Some(text) = delta
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if self.finish_reason.is_some() {
+                        return Err(
+                            "Upstream Chat Completions emitted content after finish_reason"
+                                .to_string(),
+                        );
                     }
-                };
-                push_anthropic_event(
-                    &mut events,
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": {"type": "text_delta", "text": text}
-                    }),
-                )?;
-            }
-
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                if let Some(text_idx) = self.open_text_index.take() {
+                    self.saw_refusal |= key == "refusal";
+                    if self.first_text_ms.is_none() {
+                        self.first_text_ms = Some(self.started_at.elapsed().as_millis() as u64);
+                    }
+                    self.emitted_visible_text = true;
+                    let index = match self.open_text_index {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = self.next_content_index;
+                            self.next_content_index += 1;
+                            self.open_text_index = Some(idx);
+                            push_anthropic_event(
+                                &mut events,
+                                "content_block_start",
+                                json!({
+                                    "type": "content_block_start",
+                                    "index": idx,
+                                    "content_block": {"type": "text", "text": ""}
+                                }),
+                            )?;
+                            idx
+                        }
+                    };
                     push_anthropic_event(
                         &mut events,
-                        "content_block_stop",
-                        json!({"type": "content_block_stop", "index": text_idx}),
+                        "content_block_delta",
+                        json!({
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": {"type": "text_delta", "text": text}
+                        }),
                     )?;
                 }
-                for tc in tool_calls {
-                    let tc_index = tc
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| usize::try_from(v).ok())
-                        .unwrap_or(0);
-                    let next_order = self.next_tool_order;
-                    let entry = self.tool_blocks.entry(tc_index).or_insert_with(|| {
-                        self.next_tool_order += 1;
-                        OpenChatToolBlock {
-                            id: None,
-                            name: None,
-                            accumulated_args: String::new(),
-                            order_seq: next_order,
+
+                if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    if !tool_calls.is_empty() && self.finish_reason.is_some() {
+                        return Err(
+                            "Upstream Chat Completions emitted tool_calls after finish_reason"
+                                .to_string(),
+                        );
+                    }
+                    if let Some(text_idx) = self.open_text_index.take() {
+                        push_anthropic_event(
+                            &mut events,
+                            "content_block_stop",
+                            json!({"type": "content_block_stop", "index": text_idx}),
+                        )?;
+                    }
+                    for (pos, tc) in tool_calls.iter().enumerate() {
+                        let tc_index = match tc.get("index") {
+                            None | Some(Value::Null) => pos,
+                            Some(v) => v
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or_else(|| {
+                                    "Upstream Chat tool_calls delta has invalid 'index'".to_string()
+                                })?,
+                        };
+                        if !self.tool_blocks.contains_key(&tc_index)
+                            && self.tool_blocks.len() >= MAX_BUFFERED_TOOL_BLOCKS
+                        {
+                            return Err(format!(
+                                "Upstream Chat Completions exceeded maximum of {MAX_BUFFERED_TOOL_BLOCKS} buffered tool calls"
+                            ));
                         }
-                    });
-                    if let Some(id) = tc
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        entry.id = Some(id.to_owned());
-                    }
-                    if let Some(name) = tc
-                        .pointer("/function/name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        entry.name = Some(name.to_owned());
-                    }
-                    if let Some(arg_fragment) = tc
-                        .pointer("/function/arguments")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        append_bounded_arguments(&mut entry.accumulated_args, arg_fragment)?;
+                        let next_order = self.next_tool_order;
+                        let entry = self.tool_blocks.entry(tc_index).or_insert_with(|| {
+                            self.next_tool_order += 1;
+                            OpenChatToolBlock {
+                                id: None,
+                                name: None,
+                                accumulated_args: String::new(),
+                                args_present: false,
+                                args_was_null: false,
+                                order_seq: next_order,
+                            }
+                        });
+                        if let Some(id) = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(existing_id) = entry.id.as_deref() {
+                                if existing_id != id {
+                                    return Err(format!(
+                                        "Conflicting tool_call id for index {tc_index}"
+                                    ));
+                                }
+                            } else {
+                                entry.id = Some(id.to_owned());
+                            }
+                        }
+                        if let Some(name) = tc
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(existing_name) = entry.name.as_deref() {
+                                if existing_name != name {
+                                    return Err(format!(
+                                        "Conflicting tool_call function.name for index {tc_index}"
+                                    ));
+                                }
+                            } else {
+                                entry.name = Some(name.to_owned());
+                            }
+                        }
+                        if let Some(raw_args) = tc.pointer("/function/arguments") {
+                            match raw_args {
+                                Value::String(arg_fragment) => {
+                                    entry.args_present = true;
+                                    entry.args_was_null = false;
+                                    append_bounded_tool_arguments(
+                                        &mut entry.accumulated_args,
+                                        &mut self.total_tool_arg_bytes,
+                                        arg_fragment,
+                                    )?;
+                                }
+                                Value::Null => {
+                                    if !entry.args_present {
+                                        entry.args_was_null = true;
+                                    }
+                                }
+                                _ => {
+                                    return Err(
+                                        "Upstream Chat tool_call 'function.arguments' must be a string"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        if let Some(fr) = choice
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.finish_reason = Some(fr.to_owned());
+            if let Some(fr) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(prev) = self.finish_reason.as_deref() {
+                    if prev != fr {
+                        return Err(format!(
+                            "Conflicting Chat Completions finish_reason '{fr}' after '{prev}'"
+                        ));
+                    }
+                } else {
+                    self.finish_reason = Some(fr.to_owned());
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            self.errored = true;
+            self.tool_blocks.clear();
+            self.pending_emitter.clear();
+            self.total_tool_arg_bytes = 0;
+            return Err(err);
         }
 
         Ok(events)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn finish_eof(&mut self) -> Result<Vec<Event>, String> {
+        let mut events = self.finish_eof_lazy()?;
+        self.pending_emitter.drain_into(&mut events)?;
+        Ok(events)
+    }
+
+    pub(super) fn finish_eof_lazy(&mut self) -> Result<Vec<Event>, String> {
         if self.finished || self.errored {
             return Ok(Vec::new());
         }
         if self.finish_reason.is_none() {
             self.errored = true;
+            self.tool_blocks.clear();
+            self.pending_emitter.clear();
+            self.total_tool_arg_bytes = 0;
             return Err(
                 "Upstream Chat Completions stream ended unexpectedly before completion".to_string(),
             );
         }
-        self.finalize()
+        self.finalize_lazy()
     }
 
-    fn finalize(&mut self) -> Result<Vec<Event>, String> {
+    fn finalize_lazy(&mut self) -> Result<Vec<Event>, String> {
         if self.finished {
             return Ok(Vec::new());
         }
         if self.finish_reason.is_none() {
             self.errored = true;
+            self.tool_blocks.clear();
+            self.pending_emitter.clear();
+            self.total_tool_arg_bytes = 0;
             return Err(
                 "Upstream Chat Completions stream completed without choices or finish_reason"
                     .to_string(),
@@ -874,87 +989,65 @@ impl ChatStreamTranslator {
             _ => None,
         };
 
-        let mut ordered: Vec<(usize, usize)> = self
-            .tool_blocks
-            .iter()
-            .map(|(tc_index, block)| (block.order_seq, *tc_index))
-            .collect();
-        ordered.sort_by_key(|(seq, _)| *seq);
-
-        let emit_tools = if is_truncated {
-            let any_invalid = ordered.iter().any(|(_, tc_index)| {
-                let block = &self.tool_blocks[tc_index];
-                block.name.is_none() || parse_tool_arguments_object(&block.accumulated_args).is_err()
-            });
-            if any_invalid {
+        if is_truncated {
+            // Strict safety policy (P0-2): on length / content_filter, discard all
+            // buffered tool calls unconditionally even if some look complete.
+            if !self.tool_blocks.is_empty() {
                 self.saw_truncated_tool = true;
-                false
-            } else {
-                true
+                self.tool_blocks.clear();
+                self.total_tool_arg_bytes = 0;
             }
-        } else {
+            self.tool_call_count = 0;
+        } else if !self.tool_blocks.is_empty() {
+            let mut ordered: Vec<(usize, usize)> = self
+                .tool_blocks
+                .iter()
+                .map(|(tc_index, block)| (block.order_seq, *tc_index))
+                .collect();
+            ordered.sort_by_key(|(seq, _)| *seq);
+
             for (_, tc_index) in &ordered {
                 let block = &self.tool_blocks[tc_index];
                 if block.name.is_none() {
                     self.errored = true;
+                    self.tool_blocks.clear();
+                    self.total_tool_arg_bytes = 0;
                     return Err(format!(
                         "Upstream streamed tool call index {tc_index} without a function name"
                     ));
                 }
+                if block.args_was_null {
+                    self.errored = true;
+                    self.tool_blocks.clear();
+                    self.total_tool_arg_bytes = 0;
+                    return Err("Upstream tool call 'arguments' is null".to_string());
+                }
+                if !block.args_present {
+                    self.errored = true;
+                    self.tool_blocks.clear();
+                    self.total_tool_arg_bytes = 0;
+                    return Err("Upstream tool call is missing 'arguments' field".to_string());
+                }
                 if let Err(err) = parse_tool_arguments_object(&block.accumulated_args) {
                     self.errored = true;
+                    self.tool_blocks.clear();
+                    self.total_tool_arg_bytes = 0;
                     return Err(err);
                 }
             }
-            true
-        };
 
-        if emit_tools {
+            let mut blocks = std::mem::take(&mut self.tool_blocks);
+            self.total_tool_arg_bytes = 0;
             for (_, tc_index) in ordered {
-                let block = &self.tool_blocks[&tc_index];
+                let block = blocks.swap_remove(&tc_index).unwrap();
                 let a_idx = self.next_content_index;
                 self.next_content_index += 1;
                 let id = block
                     .id
-                    .clone()
                     .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
-                let name = block.name.as_deref().unwrap_or("");
-                let partial_json = if block.accumulated_args.trim().is_empty() {
-                    "{}"
-                } else {
-                    block.accumulated_args.as_str()
-                };
-                push_anthropic_event(
-                    &mut events,
-                    "content_block_start",
-                    json!({
-                        "type": "content_block_start",
-                        "index": a_idx,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": id,
-                            "name": name,
-                            "input": {}
-                        }
-                    }),
-                )?;
-                push_anthropic_event(
-                    &mut events,
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta",
-                        "index": a_idx,
-                        "delta": {
-                            "type": "input_json_delta",
-                            "partial_json": partial_json
-                        }
-                    }),
-                )?;
-                push_anthropic_event(
-                    &mut events,
-                    "content_block_stop",
-                    json!({"type": "content_block_stop", "index": a_idx}),
-                )?;
+                let name = block.name.unwrap_or_default();
+                self.pending_emitter
+                    .push_tool(a_idx, id, name, block.accumulated_args);
                 self.tool_call_count += 1;
             }
         }
@@ -965,19 +1058,28 @@ impl ChatStreamTranslator {
             self.saw_refusal,
         );
         self.final_stop_reason = Some(stop_reason.to_owned());
-        push_anthropic_event(
-            &mut events,
-            "message_delta",
-            json!({
+        let delta_ev = Event::default()
+            .event("message_delta")
+            .json_data(json!({
                 "type": "message_delta",
                 "delta": {
                     "stop_reason": stop_reason,
                     "stop_sequence": Value::Null
                 },
                 "usage": map_chat_usage(self.usage.as_ref())
-            }),
-        )?;
-        push_anthropic_event(&mut events, "message_stop", json!({"type": "message_stop"}))?;
+            }))
+            .map_err(|err| err.to_string())?;
+        let stop_ev = Event::default()
+            .event("message_stop")
+            .json_data(json!({"type": "message_stop"}))
+            .map_err(|err| err.to_string())?;
+        if self.pending_emitter.is_empty() {
+            events.push(delta_ev);
+            events.push(stop_ev);
+        } else {
+            self.pending_emitter.push_terminal_event(delta_ev);
+            self.pending_emitter.push_terminal_event(stop_ev);
+        }
         self.finished = true;
         Ok(events)
     }

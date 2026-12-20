@@ -32,6 +32,7 @@ pub(crate) struct OpenAiModelCapabilities {
     pub(crate) context_window: Option<u64>,
     pub(crate) max_input_tokens: Option<u64>,
     pub(crate) max_output_tokens: Option<u64>,
+    pub(crate) long_context_threshold: Option<u64>,
 }
 
 const EFFORTS_STANDARD: &[&str] = &["low", "medium", "high", "xhigh"];
@@ -85,6 +86,7 @@ pub(crate) fn capabilities_for_model(model: &str) -> OpenAiModelCapabilities {
             context_window: Some(1_050_000),
             max_input_tokens: Some(922_000),
             max_output_tokens: Some(128_000),
+            long_context_threshold: Some(272_000),
         };
     }
 
@@ -108,6 +110,7 @@ pub(crate) fn capabilities_for_model(model: &str) -> OpenAiModelCapabilities {
             context_window: None,
             max_input_tokens: None,
             max_output_tokens: None,
+            long_context_threshold: None,
         };
     }
 
@@ -132,6 +135,7 @@ pub(crate) fn capabilities_for_model(model: &str) -> OpenAiModelCapabilities {
             context_window: None,
             max_input_tokens: None,
             max_output_tokens: None,
+            long_context_threshold: None,
         };
     }
 
@@ -155,6 +159,7 @@ pub(crate) fn capabilities_for_model(model: &str) -> OpenAiModelCapabilities {
             context_window: Some(400_000),
             max_input_tokens: Some(272_000),
             max_output_tokens: Some(128_000),
+            long_context_threshold: None,
         };
     }
 
@@ -183,6 +188,7 @@ pub(crate) fn capabilities_for_model(model: &str) -> OpenAiModelCapabilities {
             context_window: Some(200_000),
             max_input_tokens: None,
             max_output_tokens: Some(100_000),
+            long_context_threshold: None,
         };
     }
 
@@ -212,6 +218,7 @@ pub(crate) fn capabilities_for_model(model: &str) -> OpenAiModelCapabilities {
             context_window: Some(128_000),
             max_input_tokens: None,
             max_output_tokens: Some(4_096),
+            long_context_threshold: None,
         };
     }
 
@@ -234,6 +241,7 @@ pub(crate) fn capabilities_for_model(model: &str) -> OpenAiModelCapabilities {
         context_window: None,
         max_input_tokens: None,
         max_output_tokens: None,
+        long_context_threshold: None,
     }
 }
 
@@ -286,16 +294,38 @@ impl OpenAiModelCapabilities {
             "context_window": profile_context_window.or(self.context_window),
             "max_input_tokens": self.max_input_tokens,
             "max_output_tokens": self.max_output_tokens,
+            "long_context_threshold": self.long_context_threshold,
         })
     }
 }
 
-#[derive(Clone, Debug, Default)]
+pub(crate) const DEFAULT_REASONING_BUDGET_MIN_TOKENS: u64 = 2_048;
+pub(crate) const DEFAULT_SYSTEM_UPDATE_MAX_BYTES: usize = 512 * 1024;
+pub(crate) const DEFAULT_SYSTEM_UPDATE_MAX_COUNT: usize = 16;
+
+#[derive(Clone, Debug)]
 pub(crate) struct OpenAiProfileOptions {
     pub(crate) reasoning_context: Option<String>,
     pub(crate) expand_reasoning_budget: bool,
+    pub(crate) reasoning_budget_min_tokens: u64,
     pub(crate) reasoning_budget_cap: Option<u64>,
     pub(crate) response_timeout_secs: Option<u64>,
+    pub(crate) system_update_max_bytes: usize,
+    pub(crate) system_update_max_count: usize,
+}
+
+impl Default for OpenAiProfileOptions {
+    fn default() -> Self {
+        Self {
+            reasoning_context: None,
+            expand_reasoning_budget: false,
+            reasoning_budget_min_tokens: DEFAULT_REASONING_BUDGET_MIN_TOKENS,
+            reasoning_budget_cap: None,
+            response_timeout_secs: None,
+            system_update_max_bytes: DEFAULT_SYSTEM_UPDATE_MAX_BYTES,
+            system_update_max_count: DEFAULT_SYSTEM_UPDATE_MAX_COUNT,
+        }
+    }
 }
 
 pub(crate) fn parse_openai_options(
@@ -332,6 +362,22 @@ pub(crate) fn parse_openai_options(
             .ok_or_else(|| format!("Field 'expand_reasoning_budget' in '{name}' must be a boolean"))?;
     }
 
+    if let Some(min_tokens) = config
+        .get("reasoning_budget_min_tokens")
+        .or_else(|| config.get("reasoningBudgetMinTokens"))
+        .filter(|v| !v.is_null())
+    {
+        let value = min_tokens
+            .as_u64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                format!(
+                    "Field 'reasoning_budget_min_tokens' in '{name}' must be a positive integer"
+                )
+            })?;
+        opts.reasoning_budget_min_tokens = value;
+    }
+
     if let Some(cap) = config
         .get("reasoning_budget_cap")
         .or_else(|| config.get("reasoningBudgetCap"))
@@ -354,6 +400,40 @@ pub(crate) fn parse_openai_options(
             .filter(|v| (30..=7200).contains(v))
             .ok_or_else(|| format!("Field 'response_timeout_secs' in '{name}' must be between 30 and 7200 seconds"))?;
         opts.response_timeout_secs = Some(secs);
+    }
+
+    if let Some(max_bytes) = config
+        .get("system_update_max_bytes")
+        .or_else(|| config.get("systemUpdateMaxBytes"))
+        .filter(|v| !v.is_null())
+    {
+        let value = max_bytes
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v >= 1024 && *v <= REPLAY_ENTRY_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "Field 'system_update_max_bytes' in '{name}' must be between 1024 and {REPLAY_ENTRY_BYTES}"
+                )
+            })?;
+        opts.system_update_max_bytes = value;
+    }
+
+    if let Some(max_count) = config
+        .get("system_update_max_count")
+        .or_else(|| config.get("systemUpdateMaxCount"))
+        .filter(|v| !v.is_null())
+    {
+        let value = max_count
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| (1..=1024).contains(v))
+            .ok_or_else(|| {
+                format!(
+                    "Field 'system_update_max_count' in '{name}' must be between 1 and 1024"
+                )
+            })?;
+        opts.system_update_max_count = value;
     }
 
     Ok(opts)
@@ -389,45 +469,83 @@ fn sanitize_schema_name(raw: Option<&str>) -> String {
     }
 }
 
+const MAX_STRICT_SCHEMA_DEPTH: usize = 64;
+
 /// Validates that a JSON Schema conforms to OpenAI Structured Outputs (`strict: true`)
-/// without mutating or stripping any user-defined fields.
+/// per OpenAI's official Structured Outputs specification without mutating or stripping
+/// any user-defined fields.
+///
+/// NOTE: Only applied to Structured Outputs (`output_config.format` / `output_format`
+/// with `strict: true`). Ordinary non-strict function tool schemas are NOT validated
+/// through this function.
 fn validate_openai_strict_schema(schema: &Value, path: &str, is_root: bool) -> Result<(), String> {
+    let root_obj = schema.as_object().ok_or_else(|| {
+        format!("Structured Outputs JSON schema at '{path}' must be a JSON object")
+    })?;
+    let root_defs = root_obj.get("$defs").and_then(Value::as_object);
+    let root_definitions = root_obj.get("definitions").and_then(Value::as_object);
+    validate_openai_strict_schema_inner(schema, path, is_root, 0, root_defs, root_definitions)
+}
+
+fn is_valid_json_schema_type(name: &str) -> bool {
+    matches!(
+        name,
+        "string" | "number" | "integer" | "boolean" | "object" | "array" | "null"
+    )
+}
+
+fn validate_openai_strict_schema_inner(
+    schema: &Value,
+    path: &str,
+    is_root: bool,
+    depth: usize,
+    root_defs: Option<&Map<String, Value>>,
+    root_definitions: Option<&Map<String, Value>>,
+) -> Result<(), String> {
+    if depth > MAX_STRICT_SCHEMA_DEPTH {
+        return Err(format!(
+            "Structured Outputs JSON schema at '{path}' exceeds maximum supported nesting depth"
+        ));
+    }
     let Some(obj) = schema.as_object() else {
         return Err(format!(
             "Structured Outputs JSON schema at '{path}' must be a JSON object"
         ));
     };
 
+    // OpenAI Structured Outputs unsupported keywords (verified against official docs:
+    // https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas).
     const UNSUPPORTED_STRICT_KEYWORDS: &[&str] = &[
+        "allOf",
+        "oneOf",
+        "not",
+        "dependentRequired",
+        "dependentSchemas",
+        "dependencies",
+        "if",
+        "then",
+        "else",
         "patternProperties",
         "unevaluatedProperties",
         "unevaluatedItems",
         "propertyNames",
-        "dependentRequired",
-        "dependentSchemas",
-        "dependencies",
-        "oneOf",
-        "not",
-        "if",
-        "then",
-        "else",
         "contains",
         "minContains",
         "maxContains",
+        "prefixItems",
     ];
     for keyword in UNSUPPORTED_STRICT_KEYWORDS {
         if obj.contains_key(*keyword) {
             return Err(format!(
-                "Structured Outputs JSON schema at '{path}' uses '{keyword}', which is incompatible with OpenAI strict json_schema"
+                "Structured Outputs JSON schema at '{path}' uses '{keyword}', which is unsupported by OpenAI strict json_schema"
             ));
         }
     }
 
     if is_root {
-        let root_type = obj.get("type").and_then(Value::as_str);
-        if root_type != Some("object") {
+        if obj.contains_key("$ref") {
             return Err(
-                "OpenAI Structured Outputs requires the root JSON schema to have type \"object\""
+                "OpenAI Structured Outputs does not support a top-level '$ref' at the schema root"
                     .to_string(),
             );
         }
@@ -437,14 +555,116 @@ fn validate_openai_strict_schema(schema: &Value, path: &str, is_root: bool) -> R
                     .to_string(),
             );
         }
+        let root_type = obj.get("type").and_then(Value::as_str);
+        if root_type != Some("object") {
+            return Err(
+                "OpenAI Structured Outputs requires the root JSON schema to have type \"object\""
+                    .to_string(),
+            );
+        }
     }
 
-    let is_object = match obj.get("type") {
-        Some(Value::String(s)) => s == "object",
-        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some("object")),
-        None => obj.contains_key("properties"),
-        _ => false,
-    };
+    // Validate local `$ref` nodes (recursive `#`, `#/$defs/<name>`, `#/definitions/<name>`).
+    if let Some(ref_val) = obj.get("$ref") {
+        let ref_str = ref_val.as_str().ok_or_else(|| {
+            format!("Structured Outputs schema '$ref' at '{path}' must be a string")
+        })?;
+        if obj.len() > 1 {
+            return Err(format!(
+                "OpenAI strict Structured Outputs does not allow sibling keywords alongside '$ref' at '{path}'"
+            ));
+        }
+        if ref_str == "#" {
+            return Ok(());
+        } else if let Some(name) = ref_str.strip_prefix("#/$defs/") {
+            if name.is_empty() || root_defs.is_none_or(|defs| !defs.contains_key(name)) {
+                return Err(format!(
+                    "Structured Outputs schema '$ref' at '{path}' references missing definition '{ref_str}'"
+                ));
+            }
+            return Ok(());
+        } else if let Some(name) = ref_str.strip_prefix("#/definitions/") {
+            if name.is_empty() || root_definitions.is_none_or(|defs| !defs.contains_key(name)) {
+                return Err(format!(
+                    "Structured Outputs schema '$ref' at '{path}' references missing definition '{ref_str}'"
+                ));
+            }
+            return Ok(());
+        } else {
+            return Err(format!(
+                "OpenAI strict Structured Outputs '$ref' at '{path}' must be a local reference ('#', '#/$defs/...', or '#/definitions/...'), got '{ref_str}'"
+            ));
+        }
+    }
+
+    // Validate `type` if present, and reject untyped empty schemas.
+    let mut is_object = false;
+    let mut is_array = false;
+    match obj.get("type") {
+        Some(Value::String(s)) => {
+            if !is_valid_json_schema_type(s) {
+                return Err(format!(
+                    "Structured Outputs JSON schema at '{path}' has unsupported type '{s}'"
+                ));
+            }
+            is_object = s == "object";
+            is_array = s == "array";
+        }
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return Err(format!(
+                    "Structured Outputs JSON schema 'type' array at '{path}' must not be empty"
+                ));
+            }
+            let mut seen = std::collections::HashSet::with_capacity(arr.len());
+            for item in arr {
+                let Some(t) = item.as_str() else {
+                    return Err(format!(
+                        "Structured Outputs JSON schema 'type' array at '{path}' must contain only strings"
+                    ));
+                };
+                if !is_valid_json_schema_type(t) {
+                    return Err(format!(
+                        "Structured Outputs JSON schema at '{path}' has unsupported type '{t}'"
+                    ));
+                }
+                if !seen.insert(t) {
+                    return Err(format!(
+                        "Structured Outputs JSON schema 'type' array at '{path}' contains duplicate type '{t}'"
+                    ));
+                }
+                if t == "object" {
+                    is_object = true;
+                }
+                if t == "array" {
+                    is_array = true;
+                }
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "Structured Outputs JSON schema 'type' at '{path}' must be a string or array of strings"
+            ));
+        }
+        None => {
+            if obj.contains_key("properties") {
+                is_object = true;
+            }
+            if obj.contains_key("items") {
+                is_array = true;
+            }
+            if !is_object
+                && !is_array
+                && !obj.contains_key("anyOf")
+                && !obj.contains_key("enum")
+                && !obj.contains_key("const")
+            {
+                return Err(format!(
+                    "Structured Outputs JSON schema at '{path}' is missing 'type', 'anyOf', 'enum', 'const', or '$ref'"
+                ));
+            }
+        }
+    }
 
     if is_object {
         if obj.get("additionalProperties") != Some(&Value::Bool(false)) {
@@ -452,52 +672,107 @@ fn validate_openai_strict_schema(schema: &Value, path: &str, is_root: bool) -> R
                 "OpenAI strict Structured Outputs requires 'additionalProperties: false' on object schema at '{path}'"
             ));
         }
-        if let Some(props) = obj.get("properties") {
-            let props_obj = props.as_object().ok_or_else(|| {
-                format!("Structured Outputs schema 'properties' at '{path}' must be an object")
+        let props_obj = obj
+            .get("properties")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                format!(
+                    "OpenAI strict Structured Outputs requires object field 'properties' at '{path}'"
+                )
             })?;
-            let required = obj
-                .get("required")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    format!(
-                        "OpenAI strict Structured Outputs requires a 'required' array listing all properties at '{path}'"
-                    )
-                })?;
-            let required_names: Vec<&str> = required.iter().filter_map(Value::as_str).collect();
-            for (prop_name, prop_schema) in props_obj {
-                if !required_names.contains(&prop_name.as_str()) {
-                    return Err(format!(
-                        "OpenAI strict Structured Outputs requires property '{prop_name}' at '{path}' to be listed in 'required'"
-                    ));
-                }
-                validate_openai_strict_schema(
-                    prop_schema,
-                    &format!("{path}.properties.{prop_name}"),
-                    false,
-                )?;
+        let required = obj
+            .get("required")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!(
+                    "OpenAI strict Structured Outputs requires a 'required' array listing all properties at '{path}'"
+                )
+            })?;
+        let mut required_names = std::collections::HashSet::with_capacity(required.len());
+        for req_item in required {
+            let Some(name) = req_item.as_str() else {
+                return Err(format!(
+                    "Structured Outputs schema 'required' at '{path}' must contain only strings"
+                ));
+            };
+            if !required_names.insert(name) {
+                return Err(format!(
+                    "OpenAI strict Structured Outputs 'required' at '{path}' lists property '{name}' more than once"
+                ));
             }
+            if !props_obj.contains_key(name) {
+                return Err(format!(
+                    "OpenAI strict Structured Outputs 'required' at '{path}' references undeclared property '{name}'"
+                ));
+            }
+        }
+        for (prop_name, prop_schema) in props_obj {
+            if !required_names.contains(prop_name.as_str()) {
+                return Err(format!(
+                    "OpenAI strict Structured Outputs requires property '{prop_name}' at '{path}' to be listed in 'required'"
+                ));
+            }
+            validate_openai_strict_schema_inner(
+                prop_schema,
+                &format!("{path}.properties.{prop_name}"),
+                false,
+                depth + 1,
+                root_defs,
+                root_definitions,
+            )?;
         }
     }
 
-    if let Some(items) = obj.get("items") {
-        if items.is_object() {
-            validate_openai_strict_schema(items, &format!("{path}.items"), false)?;
-        } else {
+    if is_array {
+        let items = obj.get("items").ok_or_else(|| {
+            format!(
+                "OpenAI strict Structured Outputs requires 'items' schema on array at '{path}'"
+            )
+        })?;
+        if !items.is_object() {
             return Err(format!(
                 "OpenAI strict Structured Outputs requires 'items' at '{path}' to be a schema object"
             ));
         }
+        validate_openai_strict_schema_inner(
+            items,
+            &format!("{path}.items"),
+            false,
+            depth + 1,
+            root_defs,
+            root_definitions,
+        )?;
     }
 
-    for combiner in ["anyOf", "allOf"] {
-        if let Some(list) = obj.get(combiner) {
-            let arr = list.as_array().ok_or_else(|| {
-                format!("Structured Outputs schema '{combiner}' at '{path}' must be an array")
-            })?;
-            for (idx, sub) in arr.iter().enumerate() {
-                validate_openai_strict_schema(sub, &format!("{path}.{combiner}[{idx}]"), false)?;
-            }
+    if let Some(list) = obj.get("anyOf") {
+        let arr = list.as_array().ok_or_else(|| {
+            format!("Structured Outputs schema 'anyOf' at '{path}' must be an array")
+        })?;
+        if arr.is_empty() {
+            return Err(format!(
+                "Structured Outputs schema 'anyOf' at '{path}' must not be empty"
+            ));
+        }
+        for (idx, sub) in arr.iter().enumerate() {
+            validate_openai_strict_schema_inner(
+                sub,
+                &format!("{path}.anyOf[{idx}]"),
+                false,
+                depth + 1,
+                root_defs,
+                root_definitions,
+            )?;
+        }
+    }
+
+    if let Some(enum_val) = obj.get("enum") {
+        let arr = enum_val.as_array().ok_or_else(|| {
+            format!("Structured Outputs schema 'enum' at '{path}' must be an array")
+        })?;
+        if arr.is_empty() {
+            return Err(format!(
+                "Structured Outputs schema 'enum' at '{path}' must not be empty"
+            ));
         }
     }
 
@@ -507,10 +782,13 @@ fn validate_openai_strict_schema(schema: &Value, path: &str, is_root: bool) -> R
                 format!("Structured Outputs schema '{defs_key}' at '{path}' must be an object")
             })?;
             for (def_name, def_schema) in defs_obj {
-                validate_openai_strict_schema(
+                validate_openai_strict_schema_inner(
                     def_schema,
                     &format!("{path}.{defs_key}.{def_name}"),
                     false,
+                    depth + 1,
+                    root_defs,
+                    root_definitions,
                 )?;
             }
         }
@@ -636,20 +914,30 @@ impl StructuredOutputSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct OutputBudgetDecision {
+    pub(super) requested_max_tokens: u64,
     pub(super) effective_max_output: u64,
     pub(super) expanded: bool,
+    pub(super) skipped_small_request: bool,
     pub(super) clamped_to_model_limit: bool,
+    pub(super) cancelled_for_context: bool,
+    pub(super) input_near_or_over_limit: bool,
+    pub(super) long_context_warning: bool,
 }
 
-/// Computes the effective output token limit.
+/// Computes the effective output token limit from the final wire request's estimated
+/// input size and model/profile constraints.
 ///
-/// Default behavior strictly respects the client's `max_tokens` (clamping only if
-/// it exceeds the model's documented maximum output tokens, or rejecting if invalid).
-/// Only when the user explicitly opts in via `expand_reasoning_budget: true` in the
-/// OpenAI profile will reasoning headroom be added, bounded by model limits, remaining
-/// context window, and `reasoning_budget_cap`.
+/// - Default (`expand_reasoning_budget: false`) strictly respects client `max_tokens`,
+///   clamping only to the model's hard maximum output limit.
+/// - Even when `expand_reasoning_budget: true`, requests below `reasoning_budget_min_tokens`
+///   (default `2048`) are never expanded so auxiliary small requests stay cheap.
+/// - `reasoning_budget_cap` bounds only automatic expansion and never lowers a larger
+///   client-requested budget (only the model's hard `max_output_tokens` clamps it).
+/// - Conservative local input estimates (`estimated_input_tokens`) constrain automatic
+///   expansion against BOTH `max_input_tokens` and `context_window` without falsely
+///   rejecting legitimate upstream requests.
 pub(super) fn resolve_output_budget(
     requested_max_tokens: u64,
     profile: &ProviderProfile,
@@ -657,52 +945,70 @@ pub(super) fn resolve_output_budget(
     effective_effort: Option<&str>,
     estimated_input_tokens: u64,
 ) -> Result<OutputBudgetDecision, String> {
+    if requested_max_tokens == 0 {
+        return Err("Field 'max_tokens' must be a positive integer".to_string());
+    }
     let model_max_output = caps.max_output_tokens;
     let effective_context_window = profile.context_window.or(caps.context_window);
-    let max_input = caps.max_input_tokens.or(effective_context_window);
-
-    // Reject requests whose estimated input manifestly exceeds the hard context ceiling
-    // only when an explicit model or profile limit exists and we have clear headroom margin.
-    // Note: local estimation can overestimate dense JSON/code slightly, so check against
-    // hard limit only for obvious overflows (or let upstream return authoritative 400).
-    let remaining_context = effective_context_window
-        .map(|cw| cw.saturating_sub(estimated_input_tokens));
-    let _ = max_input;
+    let effective_max_input = match (caps.max_input_tokens, effective_context_window) {
+        (Some(mi), Some(cw)) => Some(mi.min(cw)),
+        (Some(mi), None) => Some(mi),
+        (None, Some(cw)) => Some(cw),
+        (None, None) => None,
+    };
+    let remaining_context =
+        effective_context_window.map(|cw| cw.saturating_sub(estimated_input_tokens));
+    let input_near_or_over_limit =
+        effective_max_input.is_some_and(|mi| estimated_input_tokens >= mi);
+    let long_context_warning = caps
+        .long_context_threshold
+        .is_some_and(|threshold| estimated_input_tokens > threshold);
 
     let mut limit = requested_max_tokens;
     let mut expanded = false;
+    let mut skipped_small_request = false;
     let mut clamped = false;
+    let mut cancelled_for_context = false;
 
     if let Some(opts) = &profile.openai_options {
         if opts.expand_reasoning_budget && effective_effort.is_some() {
-            // Effort-scaled reasoning headroom (never an arbitrary blind multiplier):
-            // low: +4096, medium: +8192, high: +16384, xhigh: +32768, max: +49152.
-            let headroom: u64 = match effective_effort {
-                Some("low") => 4_096,
-                Some("medium") => 8_192,
-                Some("high") => 16_384,
-                Some("xhigh") => 32_768,
-                Some("max") => 49_152,
-                _ => 0,
-            };
-            if headroom > 0 {
-                let mut candidate = requested_max_tokens.saturating_add(headroom);
-                if let Some(cap) = opts.reasoning_budget_cap {
-                    candidate = candidate.min(cap.max(requested_max_tokens));
-                }
-                if let Some(max_out) = model_max_output {
-                    candidate = candidate.min(max_out);
-                }
-                if let Some(rem) = remaining_context {
-                    if rem > requested_max_tokens {
-                        candidate = candidate.min(rem);
-                    } else {
-                        candidate = requested_max_tokens;
+            if requested_max_tokens < opts.reasoning_budget_min_tokens {
+                skipped_small_request = true;
+            } else {
+                // Effort-scaled reasoning headroom (never an arbitrary blind multiplier):
+                // low: +4096, medium: +8192, high: +16384, xhigh: +32768, max: +49152.
+                let headroom: u64 = match effective_effort {
+                    Some("low") => 4_096,
+                    Some("medium") => 8_192,
+                    Some("high") => 16_384,
+                    Some("xhigh") => 32_768,
+                    Some("max") => 49_152,
+                    _ => 0,
+                };
+                if headroom > 0 {
+                    let mut candidate = requested_max_tokens.saturating_add(headroom);
+                    if let Some(cap) = opts.reasoning_budget_cap {
+                        // Cap limits automatic expansion without lowering the client's original budget.
+                        candidate = candidate.min(cap.max(requested_max_tokens));
                     }
-                }
-                if candidate > requested_max_tokens {
-                    limit = candidate;
-                    expanded = true;
+                    if let Some(max_out) = model_max_output {
+                        candidate = candidate.min(max_out);
+                    }
+                    if input_near_or_over_limit {
+                        cancelled_for_context = true;
+                        candidate = requested_max_tokens;
+                    } else if let Some(rem) = remaining_context {
+                        if rem <= requested_max_tokens {
+                            cancelled_for_context = true;
+                            candidate = requested_max_tokens;
+                        } else if rem < candidate {
+                            candidate = rem;
+                        }
+                    }
+                    if candidate > requested_max_tokens {
+                        limit = candidate;
+                        expanded = true;
+                    }
                 }
             }
         }
@@ -716,8 +1022,13 @@ pub(super) fn resolve_output_budget(
     }
 
     Ok(OutputBudgetDecision {
+        requested_max_tokens,
         effective_max_output: limit,
         expanded,
+        skipped_small_request,
         clamped_to_model_limit: clamped,
+        cancelled_for_context,
+        input_near_or_over_limit,
+        long_context_warning,
     })
 }

@@ -113,17 +113,7 @@ pub(super) fn build_responses_request_with_meta(
                     .as_u64()
                     .filter(|v| *v > 0)
                     .ok_or_else(|| "Field 'max_tokens' must be a positive integer".to_string())?;
-                let est_input = estimate_anthropic_input_tokens(request) as u64;
-                let decision = resolve_output_budget(
-                    limit,
-                    profile,
-                    &caps,
-                    profile.effective_openai_effort(),
-                    est_input,
-                )?;
-                meta.budget_expanded = decision.expanded;
-                meta.budget_clamped = decision.clamped_to_model_limit;
-                body.insert("max_output_tokens".into(), json!(decision.effective_max_output));
+                meta.requested_max_tokens = Some(limit);
             }
         }
         if let Some(temp) = request.get("temperature").filter(|v| !v.is_null()) {
@@ -155,7 +145,30 @@ pub(super) fn build_responses_request_with_meta(
         }
     }
 
-    Ok((Value::Object(body), meta))
+    let mut wire = Value::Object(body);
+    if !for_count_tokens {
+        let est_input = estimate_wire_input_tokens(&wire);
+        meta.estimated_input_tokens = Some(est_input);
+        meta.long_context_warning = caps
+            .long_context_threshold
+            .is_some_and(|threshold| est_input > threshold);
+        if let Some(limit) = meta.requested_max_tokens {
+            let decision = resolve_output_budget(
+                limit,
+                profile,
+                &caps,
+                profile.effective_openai_effort(),
+                est_input,
+            )?;
+            meta.apply_budget_decision(decision, est_input);
+            wire.as_object_mut().unwrap().insert(
+                "max_output_tokens".into(),
+                json!(decision.effective_max_output),
+            );
+        }
+    }
+
+    Ok((wire, meta))
 }
 
 fn translate_user_message_for_responses(
@@ -515,6 +528,7 @@ pub(super) fn translate_responses_response_detailed(
         status == Some("incomplete") && incomplete_reason == Some("max_output_tokens");
     let is_content_filter =
         status == Some("incomplete") && incomplete_reason == Some("content_filter");
+    let is_abnormal_truncation = is_max_tokens || is_content_filter;
 
     enum OutputEntry {
         Text(Value),
@@ -525,6 +539,8 @@ pub(super) fn translate_responses_response_detailed(
     let mut saw_refusal = false;
     let mut saw_truncated_tool = false;
     let mut returned_reasoning_items = 0usize;
+    let mut total_tool_arg_bytes = 0usize;
+    let mut tool_items_seen = 0usize;
 
     if let Some(output) = upstream.get("output").and_then(Value::as_array) {
         for item in output {
@@ -566,29 +582,35 @@ pub(super) fn translate_responses_response_detailed(
                     }
                 }
                 Some("function_call") => {
+                    // Strict safety policy: on max_output_tokens or content_filter,
+                    // discard the entire tool batch even if some tool calls look complete.
+                    if is_abnormal_truncation {
+                        saw_truncated_tool = true;
+                        continue;
+                    }
+                    tool_items_seen += 1;
+                    if tool_items_seen > MAX_BUFFERED_TOOL_BLOCKS {
+                        return Err(format!(
+                            "Upstream Responses returned more than {MAX_BUFFERED_TOOL_BLOCKS} tool calls"
+                        ));
+                    }
                     let item_status = item.get("status").and_then(Value::as_str);
-                    let item_incomplete = matches!(item_status, Some("in_progress" | "incomplete"));
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty());
-                    if item_incomplete || name.is_none() {
-                        if is_max_tokens || is_content_filter {
-                            saw_truncated_tool = true;
-                            continue;
-                        }
-                        if name.is_none() {
-                            return Err(
-                                "Upstream Responses function_call item is missing 'name'"
-                                    .to_string(),
-                            );
-                        }
+                    if matches!(
+                        item_status,
+                        Some("in_progress" | "incomplete" | "failed" | "cancelled")
+                    ) {
                         return Err(
                             "Upstream Responses returned an incomplete function_call in a completed response"
                                 .to_string(),
                         );
                     }
-                    let name = name.unwrap();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "Upstream Responses function_call item is missing 'name'".to_string()
+                        })?;
                     let call_id = item
                         .get("call_id")
                         .or_else(|| item.get("id"))
@@ -596,29 +618,14 @@ pub(super) fn translate_responses_response_detailed(
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
-                    let args_raw = item
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    match parse_tool_arguments_object(args_raw) {
-                        Ok(input) => {
-                            entries.push(OutputEntry::Tool(json!({
-                                "type": "tool_use",
-                                "id": call_id,
-                                "name": name,
-                                "input": input
-                            })));
-                        }
-                        Err(err) => {
-                            // If truncated by max_output_tokens (and not marked completed),
-                            // drop the incomplete tool call instead of turning it into 502 or {}.
-                            if is_max_tokens && item_status != Some("completed") {
-                                saw_truncated_tool = true;
-                            } else {
-                                return Err(err);
-                            }
-                        }
-                    }
+                    let (raw_args, input) = parse_tool_arguments_value(item.get("arguments"))?;
+                    check_tool_argument_size_budget(0, &mut total_tool_arg_bytes, raw_args.len())?;
+                    entries.push(OutputEntry::Tool(json!({
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": name,
+                        "input": input
+                    })));
                 }
                 _ => {}
             }
@@ -631,9 +638,6 @@ pub(super) fn translate_responses_response_detailed(
         entries.push(OutputEntry::Text(json!({"type": "text", "text": text})));
     }
 
-    // Never return a partial parallel tool batch when max_output_tokens / content_filter
-    // truncated a tool call: keep all completed valid text and drop the incomplete batch.
-    let drop_tools = (is_max_tokens || is_content_filter) && saw_truncated_tool;
     let mut content = Vec::with_capacity(entries.len());
     let mut tool_call_count = 0usize;
     let mut has_visible_text = false;
@@ -644,7 +648,7 @@ pub(super) fn translate_responses_response_detailed(
                 content.push(block);
             }
             OutputEntry::Tool(block) => {
-                if !drop_tools {
+                if !is_abnormal_truncation {
                     tool_call_count += 1;
                     content.push(block);
                 }
@@ -707,32 +711,54 @@ struct OpenResponsesTextBlock {
     text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolLifecycleState {
+    InProgress,
+    Incomplete,
+    Completed,
+}
+
 /// Buffered until the terminal response event so incomplete/truncated tool calls
 /// are never prematurely emitted as executable `tool_use` blocks or fabricated as `{}`.
 struct OpenResponsesToolBlock {
-    call_id: String,
-    name: String,
+    call_id: Option<String>,
+    name: Option<String>,
     item_id: Option<String>,
     accumulated_args: String,
-    done_seen: bool,
-    item_incomplete: bool,
-    item_completed_status: bool,
+    args_present: bool,
+    args_was_null: bool,
+    args_finalized: bool,
+    state: ToolLifecycleState,
+    explicit_in_progress: bool,
 }
 
 impl OpenResponsesToolBlock {
-    fn merge_final_args(&mut self, final_args: Option<&str>) -> Result<(), String> {
+    fn merge_final_args(
+        &mut self,
+        final_args: Option<&str>,
+        total_bytes: &mut usize,
+    ) -> Result<(), String> {
         if let Some(args) = final_args {
+            if self.args_finalized {
+                if args != self.accumulated_args {
+                    return Err(
+                        "Final tool arguments disagree with previously finalized arguments"
+                            .to_string(),
+                    );
+                }
+                return Ok(());
+            }
             let suffix = args
                 .strip_prefix(&self.accumulated_args)
                 .ok_or("Final tool arguments disagree with previously streamed arguments")?;
             if !suffix.is_empty() {
-                if self.done_seen {
-                    return Err("Tool arguments changed after the call ended".into());
-                }
-                append_bounded_arguments(&mut self.accumulated_args, suffix)?;
+                append_bounded_tool_arguments(&mut self.accumulated_args, total_bytes, suffix)?;
             }
+            self.args_present = true;
+            self.args_finalized = true;
+        } else {
+            self.args_finalized = true;
         }
-        self.done_seen = true;
         Ok(())
     }
 }
@@ -745,6 +771,8 @@ pub(super) struct ResponsesStreamTranslator {
     next_content_index: usize,
     text_blocks: IndexMap<(usize, usize), OpenResponsesTextBlock>,
     tool_blocks: IndexMap<usize, OpenResponsesToolBlock>,
+    total_tool_arg_bytes: usize,
+    pending_emitter: PendingToolEmitter,
     seen_sequence_numbers: std::collections::HashSet<u64>,
     has_tool_use: bool,
     saw_refusal: bool,
@@ -773,6 +801,8 @@ impl ResponsesStreamTranslator {
             next_content_index: 0,
             text_blocks: IndexMap::new(),
             tool_blocks: IndexMap::new(),
+            total_tool_arg_bytes: 0,
+            pending_emitter: PendingToolEmitter::default(),
             seen_sequence_numbers: std::collections::HashSet::new(),
             has_tool_use: false,
             saw_refusal: false,
@@ -790,6 +820,14 @@ impl ResponsesStreamTranslator {
             finished: false,
             errored: false,
         }
+    }
+
+    pub(super) fn next_pending_event(&mut self) -> Result<Option<Event>, String> {
+        self.pending_emitter.next_event()
+    }
+
+    pub(super) fn has_pending_events(&self) -> bool {
+        !self.pending_emitter.is_empty()
     }
 
     pub(super) fn start_events(&self) -> Result<Vec<Event>, String> {
@@ -817,7 +855,14 @@ impl ResponsesStreamTranslator {
         Ok(events)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn process_frame(&mut self, frame: &SseFrame) -> Result<Vec<Event>, String> {
+        let mut events = self.process_frame_lazy(frame)?;
+        self.pending_emitter.drain_into(&mut events)?;
+        Ok(events)
+    }
+
+    pub(super) fn process_frame_lazy(&mut self, frame: &SseFrame) -> Result<Vec<Event>, String> {
         if self.finished || self.errored {
             return Ok(Vec::new());
         }
@@ -854,73 +899,55 @@ impl ResponsesStreamTranslator {
             .unwrap_or_default();
 
         let mut events = Vec::new();
-        match event_type {
-            "response.created" | "response.in_progress" => {}
-            "response.output_item.added" => {
-                let output_index = event
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                if let Some(item) = event.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        self.register_tool_block(output_index, item)?;
+        let res: Result<(), String> = (|| {
+            match event_type {
+                "response.created" | "response.in_progress" => {}
+                "response.output_item.added" => {
+                    let output_index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    if let Some(item) = event.get("item") {
+                        if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                            self.register_tool_block(output_index, item)?;
+                        }
                     }
                 }
-            }
-            "response.content_part.added" => {
-                let output_index = event
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                let content_index = event
-                    .get("content_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                if let Some(part) = event.get("part") {
-                    match part.get("type").and_then(Value::as_str) {
-                        Some("output_text" | "text") => {
-                            let existing_text = self
-                                .text_blocks
-                                .get(&(output_index, content_index))
-                                .map(|b| b.text.clone());
-                            if existing_text.is_none() {
-                                self.ensure_text_block(output_index, content_index, &mut events)?;
-                            }
-                            if let Some(text) = part
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                let prev = existing_text.as_deref().unwrap_or("");
-                                if let Some(suffix) = text.strip_prefix(prev) {
-                                    if !suffix.is_empty() {
-                                        self.append_text(
-                                            output_index,
-                                            content_index,
-                                            suffix,
-                                            &mut events,
-                                        )?;
-                                    }
-                                }
-                            }
-                        }
-                        Some("refusal") => {
-                            self.saw_refusal = true;
-                            if let Some(text) = part
-                                .get("refusal")
-                                .or_else(|| part.get("text"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                let prev = self
+                "response.content_part.added" => {
+                    let output_index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    let content_index = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    if let Some(part) = event.get("part") {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("output_text" | "text") => {
+                                let existing_text = self
                                     .text_blocks
                                     .get(&(output_index, content_index))
-                                    .map(|b| b.text.as_str())
-                                    .unwrap_or("");
-                                if let Some(suffix) = text.strip_prefix(prev) {
+                                    .map(|b| b.text.clone());
+                                if existing_text.is_none() {
+                                    self.ensure_text_block(
+                                        output_index,
+                                        content_index,
+                                        &mut events,
+                                    )?;
+                                }
+                                if let Some(text) = part
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let prev = existing_text.as_deref().unwrap_or("");
+                                    let suffix = text.strip_prefix(prev).ok_or(
+                                        "Content part text disagrees with previously streamed text",
+                                    )?;
                                     if !suffix.is_empty() {
                                         self.append_text(
                                             output_index,
@@ -931,257 +958,219 @@ impl ResponsesStreamTranslator {
                                     }
                                 }
                             }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "response.output_text.delta" | "response.refusal.delta" => {
-                self.saw_refusal |= event_type == "response.refusal.delta";
-                let output_index = event
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                let content_index = event
-                    .get("content_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                if let Some(delta) = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.append_text(output_index, content_index, delta, &mut events)?;
-                }
-            }
-            "response.output_text.done" | "response.refusal.done" | "response.content_part.done" => {
-                self.saw_refusal |= event_type == "response.refusal.done"
-                    || event.pointer("/part/type").and_then(Value::as_str) == Some("refusal");
-                let output_index = event
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                let content_index = event
-                    .get("content_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                let final_text = event
-                    .get("text")
-                    .or_else(|| event.get("refusal"))
-                    .or_else(|| event.pointer("/part/text"))
-                    .or_else(|| event.pointer("/part/refusal"))
-                    .and_then(Value::as_str);
-                if let Some(text) = final_text {
-                    let previous = self
-                        .text_blocks
-                        .get(&(output_index, content_index))
-                        .map(|block| block.text.as_str())
-                        .unwrap_or("");
-                    let suffix = text
-                        .strip_prefix(previous)
-                        .ok_or("Final text disagrees with previously streamed text")?;
-                    if !suffix.is_empty() {
-                        self.append_text(output_index, content_index, suffix, &mut events)?;
-                    }
-                }
-                if let Some(block) = self.text_blocks.get_mut(&(output_index, content_index)) {
-                    if !block.closed {
-                        push_anthropic_event(
-                            &mut events,
-                            "content_block_stop",
-                            json!({"type": "content_block_stop", "index": block.anthropic_index}),
-                        )?;
-                        block.closed = true;
-                    }
-                }
-            }
-            "response.function_call_arguments.delta" => {
-                let output_index = self.resolve_tool_output_index(&event)?;
-                if let Some(delta) = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let block = self.tool_blocks.get_mut(&output_index).ok_or_else(|| {
-                        format!(
-                            "Received function_call_arguments.delta for unknown output_index {output_index}"
-                        )
-                    })?;
-                    if block.done_seen {
-                        return Err("Tool arguments changed after the call ended".into());
-                    }
-                    append_bounded_arguments(&mut block.accumulated_args, delta)?;
-                }
-            }
-            "response.function_call_arguments.done" => {
-                let output_index = self.resolve_tool_output_index(&event)?;
-                let event_args = event.get("arguments").and_then(Value::as_str);
-                if let Some(block) = self.tool_blocks.get_mut(&output_index) {
-                    block.merge_final_args(event_args)?;
-                }
-            }
-            "response.output_item.done" => {
-                let output_index = event
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                if let Some(item) = event.get("item") {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("reasoning") => {
-                            self.returned_reasoning_items += 1;
-                        }
-                        Some("message") => {
-                            if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                                for (content_index, part) in parts.iter().enumerate() {
-                                    let kind = part.get("type").and_then(Value::as_str);
-                                    let text = match kind {
-                                        Some("output_text" | "text") => {
-                                            part.get("text").and_then(Value::as_str)
-                                        }
-                                        Some("refusal") => {
-                                            self.saw_refusal = true;
-                                            part.get("refusal")
-                                                .or_else(|| part.get("text"))
-                                                .and_then(Value::as_str)
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(full) = text.filter(|s| !s.is_empty()) {
-                                        let prev = self
-                                            .text_blocks
-                                            .get(&(output_index, content_index))
-                                            .map(|b| b.text.as_str())
-                                            .unwrap_or("");
-                                        if let Some(suffix) = full.strip_prefix(prev) {
-                                            if !suffix.is_empty() {
-                                                self.append_text(
-                                                    output_index,
-                                                    content_index,
-                                                    suffix,
-                                                    &mut events,
-                                                )?;
-                                            }
-                                        }
+                            Some("refusal") => {
+                                self.saw_refusal = true;
+                                if let Some(text) = part
+                                    .get("refusal")
+                                    .or_else(|| part.get("text"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let prev = self
+                                        .text_blocks
+                                        .get(&(output_index, content_index))
+                                        .map(|b| b.text.as_str())
+                                        .unwrap_or("");
+                                    let suffix = text.strip_prefix(prev).ok_or(
+                                        "Refusal text disagrees with previously streamed text",
+                                    )?;
+                                    if !suffix.is_empty() {
+                                        self.append_text(
+                                            output_index,
+                                            content_index,
+                                            suffix,
+                                            &mut events,
+                                        )?;
                                     }
                                 }
                             }
+                            _ => {}
                         }
-                        Some("function_call") => {
-                            if !self.tool_blocks.contains_key(&output_index) {
-                                self.register_tool_block(output_index, item)?;
+                    }
+                }
+                "response.output_text.delta" | "response.refusal.delta" => {
+                    self.saw_refusal |= event_type == "response.refusal.delta";
+                    let output_index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    let content_index = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    if let Some(delta) = event
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.append_text(output_index, content_index, delta, &mut events)?;
+                    }
+                }
+                "response.output_text.done"
+                | "response.refusal.done"
+                | "response.content_part.done" => {
+                    self.saw_refusal |= event_type == "response.refusal.done"
+                        || event.pointer("/part/type").and_then(Value::as_str) == Some("refusal");
+                    let output_index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    let content_index = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    let final_text = event
+                        .get("text")
+                        .or_else(|| event.get("refusal"))
+                        .or_else(|| event.pointer("/part/text"))
+                        .or_else(|| event.pointer("/part/refusal"))
+                        .and_then(Value::as_str);
+                    if let Some(text) = final_text {
+                        let previous = self
+                            .text_blocks
+                            .get(&(output_index, content_index))
+                            .map(|block| block.text.as_str())
+                            .unwrap_or("");
+                        let suffix = text
+                            .strip_prefix(previous)
+                            .ok_or("Final text disagrees with previously streamed text")?;
+                        if !suffix.is_empty() {
+                            self.append_text(output_index, content_index, suffix, &mut events)?;
+                        }
+                    }
+                    if let Some(block) = self.text_blocks.get_mut(&(output_index, content_index)) {
+                        if !block.closed {
+                            push_anthropic_event(
+                                &mut events,
+                                "content_block_stop",
+                                json!({"type": "content_block_stop", "index": block.anthropic_index}),
+                            )?;
+                            block.closed = true;
+                        }
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    let output_index = self.resolve_tool_output_index(&event)?;
+                    if let Some(raw_delta) = event.get("delta") {
+                        if !raw_delta.is_null() {
+                            let delta = raw_delta.as_str().ok_or_else(|| {
+                                "Upstream function_call_arguments.delta 'delta' must be a string"
+                                    .to_string()
+                            })?;
+                            let block = self.tool_blocks.get_mut(&output_index).ok_or_else(|| {
+                                format!(
+                                    "Received function_call_arguments.delta for unknown output_index {output_index}"
+                                )
+                            })?;
+                            if block.args_finalized {
+                                return Err("Tool arguments changed after the call ended".into());
                             }
+                            block.args_present = true;
+                            if !delta.is_empty() {
+                                append_bounded_tool_arguments(
+                                    &mut block.accumulated_args,
+                                    &mut self.total_tool_arg_bytes,
+                                    delta,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                "response.function_call_arguments.done" => {
+                    let output_index = self.resolve_tool_output_index(&event)?;
+                    match event.get("arguments") {
+                        None => {
                             if let Some(block) = self.tool_blocks.get_mut(&output_index) {
-                                let item_status = item.get("status").and_then(Value::as_str);
-                                if matches!(item_status, Some("in_progress" | "incomplete")) {
-                                    block.item_incomplete = true;
-                                } else if item_status == Some("completed") {
-                                    block.item_completed_status = true;
-                                }
-                                let args = item.get("arguments").and_then(Value::as_str);
-                                block.merge_final_args(args)?;
+                                block.merge_final_args(None, &mut self.total_tool_arg_bytes)?;
                             }
                         }
-                        _ => {}
-                    }
-                }
-                for ((o_idx, _), block) in &mut self.text_blocks {
-                    if *o_idx == output_index && !block.closed {
-                        push_anthropic_event(
-                            &mut events,
-                            "content_block_stop",
-                            json!({"type": "content_block_stop", "index": block.anthropic_index}),
-                        )?;
-                        block.closed = true;
-                    }
-                }
-            }
-            "response.completed" => {
-                if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object()) {
-                    self.usage = Some(usage.clone());
-                }
-                // Fallback when upstream provides authoritative content only inside response.completed.
-                if let Some(output) = event.pointer("/response/output").and_then(Value::as_array) {
-                    if self.returned_reasoning_items == 0 {
-                        self.returned_reasoning_items = output
-                            .iter()
-                            .filter(|item| item["type"] == "reasoning")
-                            .count();
-                    }
-                    if self.text_blocks.is_empty() && self.tool_blocks.is_empty() {
-                        for (output_index, item) in output.iter().enumerate() {
-                            match item.get("type").and_then(Value::as_str) {
-                                Some("message") => {
-                                    if let Some(parts) =
-                                        item.get("content").and_then(Value::as_array)
-                                    {
-                                        for (c_idx, part) in parts.iter().enumerate() {
-                                            match part.get("type").and_then(Value::as_str) {
-                                                Some("output_text" | "text") => {
-                                                    if let Some(text) = part
-                                                        .get("text")
-                                                        .and_then(Value::as_str)
-                                                        .filter(|s| !s.is_empty())
-                                                    {
-                                                        self.append_text(
-                                                            output_index,
-                                                            c_idx,
-                                                            text,
-                                                            &mut events,
-                                                        )?;
-                                                    }
-                                                }
-                                                Some("refusal") => {
-                                                    self.saw_refusal = true;
-                                                    if let Some(text) = part
-                                                        .get("refusal")
-                                                        .or_else(|| part.get("text"))
-                                                        .and_then(Value::as_str)
-                                                        .filter(|s| !s.is_empty())
-                                                    {
-                                                        self.append_text(
-                                                            output_index,
-                                                            c_idx,
-                                                            text,
-                                                            &mut events,
-                                                        )?;
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                }
-                                Some("function_call") => {
-                                    self.register_tool_block(output_index, item)?;
-                                    if let Some(block) = self.tool_blocks.get_mut(&output_index) {
-                                        block.done_seen = true;
-                                    }
-                                }
-                                _ => {}
+                        Some(Value::String(s)) => {
+                            if let Some(block) = self.tool_blocks.get_mut(&output_index) {
+                                block.args_was_null = false;
+                                block.merge_final_args(
+                                    Some(s.as_str()),
+                                    &mut self.total_tool_arg_bytes,
+                                )?;
                             }
+                        }
+                        Some(Value::Null) => {
+                            if let Some(block) = self.tool_blocks.get_mut(&output_index) {
+                                if !block.args_present {
+                                    block.args_was_null = true;
+                                }
+                                block.args_finalized = true;
+                            }
+                        }
+                        Some(_) => {
+                            return Err(
+                                "Upstream function_call_arguments.done 'arguments' must be a string"
+                                    .to_string(),
+                            );
                         }
                     }
                 }
-                self.close_all_open_blocks(&mut events, false)?;
-                let stop_reason = if self.has_tool_use {
-                    "tool_use"
-                } else if self.saw_refusal {
-                    "refusal"
-                } else {
-                    "end_turn"
-                };
-                self.emit_terminal_stop(stop_reason, &mut events)?;
-            }
-            "response.incomplete" => {
-                if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object()) {
-                    self.usage = Some(usage.clone());
+                "response.output_item.done" => {
+                    let output_index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    if let Some(item) = event.get("item") {
+                        match item.get("type").and_then(Value::as_str) {
+                            Some("reasoning") => {
+                                self.returned_reasoning_items += 1;
+                            }
+                            Some("message") => {
+                                self.reconcile_message_item(output_index, item, &mut events)?;
+                            }
+                            Some("function_call") => {
+                                self.reconcile_tool_item(output_index, item, true)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for ((o_idx, _), block) in &mut self.text_blocks {
+                        if *o_idx == output_index && !block.closed {
+                            push_anthropic_event(
+                                &mut events,
+                                "content_block_stop",
+                                json!({"type": "content_block_stop", "index": block.anthropic_index}),
+                            )?;
+                            block.closed = true;
+                        }
+                    }
                 }
-                if self.returned_reasoning_items == 0 {
+                "response.completed" => {
+                    if event
+                        .pointer("/response/error")
+                        .is_some_and(|v| !v.is_null())
+                    {
+                        let msg = event
+                            .pointer("/response/error/message")
+                            .and_then(Value::as_str)
+                            .map(sanitize_error_text)
+                            .unwrap_or_else(|| safe_error_message(&event));
+                        return Err(msg);
+                    }
+                    if let Some(resp_status) =
+                        event.pointer("/response/status").and_then(Value::as_str)
+                    {
+                        if resp_status != "completed" {
+                            return Err(format!(
+                                "Upstream response.completed carried unexpected status '{resp_status}'"
+                            ));
+                        }
+                    }
+                    if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object())
+                    {
+                        self.usage = Some(usage.clone());
+                    }
+                    // Always reconcile authoritative output from response.completed so missing
+                    // final tools/text are included and conflicting updates are rejected.
                     if let Some(output) =
                         event.pointer("/response/output").and_then(Value::as_array)
                     {
@@ -1189,43 +1178,99 @@ impl ResponsesStreamTranslator {
                             .iter()
                             .filter(|item| item["type"] == "reasoning")
                             .count();
+                        for (output_index, item) in output.iter().enumerate() {
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("message") => {
+                                    self.reconcile_message_item(output_index, item, &mut events)?;
+                                }
+                                Some("function_call") => {
+                                    self.reconcile_tool_item(output_index, item, true)?;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.close_all_open_blocks(&mut events, false)?;
+                    let stop_reason = if self.has_tool_use {
+                        "tool_use"
+                    } else if self.saw_refusal {
+                        "refusal"
+                    } else {
+                        "end_turn"
+                    };
+                    self.emit_terminal_stop(stop_reason, &mut events)?;
+                }
+                "response.incomplete" => {
+                    if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object())
+                    {
+                        self.usage = Some(usage.clone());
+                    }
+                    if let Some(output) =
+                        event.pointer("/response/output").and_then(Value::as_array)
+                    {
+                        self.returned_reasoning_items = output
+                            .iter()
+                            .filter(|item| item["type"] == "reasoning")
+                            .count();
+                        if output
+                            .iter()
+                            .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+                        {
+                            self.saw_truncated_tool = true;
+                        }
+                        if self.text_blocks.is_empty() {
+                            for (output_index, item) in output.iter().enumerate() {
+                                if item.get("type").and_then(Value::as_str) == Some("message") {
+                                    let _ =
+                                        self.reconcile_message_item(output_index, item, &mut events);
+                                }
+                            }
+                        }
+                    }
+                    let reason = event
+                        .pointer("/response/incomplete_details/reason")
+                        .and_then(Value::as_str);
+                    match reason {
+                        Some("max_output_tokens") => {
+                            self.truncation_reason = Some("max_output_tokens");
+                            self.close_all_open_blocks(&mut events, true)?;
+                            self.emit_terminal_stop("max_tokens", &mut events)?;
+                        }
+                        Some("content_filter") => {
+                            self.truncation_reason = Some("content_filter");
+                            self.close_all_open_blocks(&mut events, true)?;
+                            self.emit_terminal_stop("refusal", &mut events)?;
+                        }
+                        other => {
+                            let detail = other.unwrap_or("unspecified reason");
+                            return Err(format!(
+                                "Upstream OpenAI Responses stream incomplete: {detail}"
+                            ));
+                        }
                     }
                 }
-                let reason = event
-                    .pointer("/response/incomplete_details/reason")
-                    .and_then(Value::as_str);
-                match reason {
-                    Some("max_output_tokens") => {
-                        self.truncation_reason = Some("max_output_tokens");
-                        self.close_all_open_blocks(&mut events, true)?;
-                        self.emit_terminal_stop("max_tokens", &mut events)?;
-                    }
-                    Some("content_filter") => {
-                        self.truncation_reason = Some("content_filter");
-                        self.close_all_open_blocks(&mut events, true)?;
-                        self.emit_terminal_stop("refusal", &mut events)?;
-                    }
-                    other => {
-                        self.errored = true;
-                        let detail = other.unwrap_or("unspecified reason");
-                        return Err(format!("Upstream OpenAI Responses stream incomplete: {detail}"));
-                    }
+                "response.cancelled" => {
+                    return Err("Upstream OpenAI Responses stream was cancelled".to_string());
                 }
+                "response.failed" | "error" => {
+                    let msg = event
+                        .pointer("/response/error/message")
+                        .and_then(Value::as_str)
+                        .map(sanitize_error_text)
+                        .unwrap_or_else(|| safe_error_message(&event));
+                    return Err(msg);
+                }
+                _ => {}
             }
-            "response.cancelled" => {
-                self.errored = true;
-                return Err("Upstream OpenAI Responses stream was cancelled".to_string());
-            }
-            "response.failed" | "error" => {
-                self.errored = true;
-                let msg = event
-                    .pointer("/response/error/message")
-                    .and_then(Value::as_str)
-                    .map(sanitize_error_text)
-                    .unwrap_or_else(|| safe_error_message(&event));
-                return Err(msg);
-            }
-            _ => {}
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            self.errored = true;
+            self.tool_blocks.clear();
+            self.pending_emitter.clear();
+            self.total_tool_arg_bytes = 0;
+            return Err(err);
         }
 
         if let Some(replay) = &mut self.replay {
@@ -1308,64 +1353,284 @@ impl ResponsesStreamTranslator {
         )
     }
 
-    fn register_tool_block(&mut self, output_index: usize, item: &Value) -> Result<(), String> {
-        if self.tool_blocks.contains_key(&output_index) {
+    fn reconcile_message_item(
+        &mut self,
+        output_index: usize,
+        item: &Value,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
             return Ok(());
+        };
+        for (content_index, part) in parts.iter().enumerate() {
+            let kind = part.get("type").and_then(Value::as_str);
+            let text = match kind {
+                Some("output_text" | "text") => part.get("text").and_then(Value::as_str),
+                Some("refusal") => {
+                    self.saw_refusal = true;
+                    part.get("refusal")
+                        .or_else(|| part.get("text"))
+                        .and_then(Value::as_str)
+                }
+                _ => None,
+            };
+            if let Some(full) = text.filter(|s| !s.is_empty()) {
+                let prev = self
+                    .text_blocks
+                    .get(&(output_index, content_index))
+                    .map(|b| b.text.as_str())
+                    .unwrap_or("");
+                let suffix = full
+                    .strip_prefix(prev)
+                    .ok_or("Final message text disagrees with previously streamed text")?;
+                if !suffix.is_empty() {
+                    self.append_text(output_index, content_index, suffix, events)?;
+                }
+            }
         }
-        let call_id = item
-            .get("call_id")
-            .or_else(|| item.get("id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Upstream Responses function_call item is missing 'name'".to_string())?;
+        Ok(())
+    }
+
+    fn find_existing_tool_index(&self, output_index: usize, item: &Value) -> Option<usize> {
+        if self.tool_blocks.contains_key(&output_index) {
+            return Some(output_index);
+        }
         let item_id = item
             .get("id")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let initial_args = item
-            .get("arguments")
+            .filter(|s| !s.is_empty());
+        let call_id = item
+            .get("call_id")
             .and_then(Value::as_str)
-            .unwrap_or("");
+            .filter(|s| !s.is_empty());
+        if let Some(iid) = item_id {
+            if let Some((idx, _)) = self
+                .tool_blocks
+                .iter()
+                .find(|(_, block)| block.item_id.as_deref() == Some(iid))
+            {
+                return Some(*idx);
+            }
+        }
+        if let Some(cid) = call_id {
+            if let Some((idx, _)) = self
+                .tool_blocks
+                .iter()
+                .find(|(_, block)| block.call_id.as_deref() == Some(cid))
+            {
+                return Some(*idx);
+            }
+        }
+        None
+    }
+
+    fn register_tool_block(&mut self, output_index: usize, item: &Value) -> Result<(), String> {
+        self.reconcile_tool_item(output_index, item, false)
+    }
+
+    fn reconcile_tool_item(
+        &mut self,
+        output_index: usize,
+        item: &Value,
+        is_final: bool,
+    ) -> Result<(), String> {
+        let incoming_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let incoming_item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let incoming_call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let item_status = item.get("status").and_then(Value::as_str);
+        if let Some(status) = item_status {
+            if !matches!(status, "in_progress" | "incomplete" | "completed") {
+                return Err(format!(
+                    "Upstream Responses function_call carried unexpected status '{status}'"
+                ));
+            }
+        }
+
+        let incoming_args: Option<Option<&str>> = match item.get("arguments") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(s.as_str())),
+            Some(_) => {
+                return Err(
+                    "Upstream Responses function_call 'arguments' must be a JSON string"
+                        .to_string(),
+                );
+            }
+        };
+
+        if let Some(existing_idx) = self.find_existing_tool_index(output_index, item) {
+            let block = self.tool_blocks.get_mut(&existing_idx).unwrap();
+            if let Some(name) = incoming_name {
+                if let Some(existing_name) = block.name.as_deref() {
+                    if existing_name != name {
+                        return Err(format!(
+                            "Conflicting function_call name for output_index {existing_idx}"
+                        ));
+                    }
+                } else {
+                    block.name = Some(name.to_owned());
+                }
+            }
+            if let Some(iid) = incoming_item_id {
+                if let Some(existing) = block.item_id.as_deref() {
+                    if existing != iid {
+                        return Err(format!(
+                            "Conflicting function_call id for output_index {existing_idx}"
+                        ));
+                    }
+                } else {
+                    block.item_id = Some(iid.to_owned());
+                }
+            }
+            if let Some(cid) = incoming_call_id {
+                if let Some(existing) = block.call_id.as_deref() {
+                    if existing != cid {
+                        return Err(format!(
+                            "Conflicting function_call call_id for output_index {existing_idx}"
+                        ));
+                    }
+                } else {
+                    block.call_id = Some(cid.to_owned());
+                }
+            }
+
+            if is_final {
+                match item_status {
+                    Some("completed") => {
+                        block.state = ToolLifecycleState::Completed;
+                        block.explicit_in_progress = false;
+                    }
+                    Some("in_progress" | "incomplete") => {
+                        block.state = ToolLifecycleState::Incomplete;
+                    }
+                    None if block.state == ToolLifecycleState::InProgress => {
+                        block.state = ToolLifecycleState::Completed;
+                        block.explicit_in_progress = false;
+                    }
+                    _ => {}
+                }
+                match incoming_args {
+                    Some(Some(args)) => {
+                        block.args_was_null = false;
+                        block.merge_final_args(Some(args), &mut self.total_tool_arg_bytes)?;
+                    }
+                    Some(None) => {
+                        if !block.args_present {
+                            block.args_was_null = true;
+                        }
+                        block.args_finalized = true;
+                    }
+                    None => {
+                        block.args_finalized = true;
+                    }
+                }
+            } else {
+                // Duplicate output_item.added for same tool: verify arguments do not contradict.
+                if let Some(Some(args)) = incoming_args {
+                    if !args.is_empty() && args != block.accumulated_args {
+                        let suffix = args.strip_prefix(&block.accumulated_args).ok_or(
+                            "Duplicate function_call item disagrees with previously streamed arguments",
+                        )?;
+                        if block.args_finalized && !suffix.is_empty() {
+                            return Err("Tool arguments changed after the call ended".into());
+                        }
+                        if !suffix.is_empty() {
+                            append_bounded_tool_arguments(
+                                &mut block.accumulated_args,
+                                &mut self.total_tool_arg_bytes,
+                                suffix,
+                            )?;
+                        }
+                        block.args_present = true;
+                        block.args_was_null = false;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if self.tool_blocks.len() >= MAX_BUFFERED_TOOL_BLOCKS {
+            return Err(format!(
+                "Upstream Responses exceeded maximum of {MAX_BUFFERED_TOOL_BLOCKS} buffered tool calls"
+            ));
+        }
 
         let mut accumulated_args = String::new();
-        if !initial_args.is_empty() {
-            append_bounded_arguments(&mut accumulated_args, initial_args)?;
-        }
+        let (args_present, args_was_null) = match incoming_args {
+            Some(Some(args)) => {
+                if !args.is_empty() {
+                    append_bounded_tool_arguments(
+                        &mut accumulated_args,
+                        &mut self.total_tool_arg_bytes,
+                        args,
+                    )?;
+                }
+                (true, false)
+            }
+            Some(None) => (false, true),
+            None => (false, false),
+        };
+
+        let (state, explicit_in_progress) = match (is_final, item_status) {
+            (_, Some("completed")) => (ToolLifecycleState::Completed, false),
+            (_, Some("incomplete")) => (ToolLifecycleState::Incomplete, false),
+            (true, Some("in_progress")) => (ToolLifecycleState::Incomplete, true),
+            (false, Some("in_progress")) => (ToolLifecycleState::InProgress, true),
+            (true, None) => (ToolLifecycleState::Completed, false),
+            (false, None) => (ToolLifecycleState::InProgress, false),
+            _ => unreachable!(),
+        };
 
         self.tool_blocks.insert(
             output_index,
             OpenResponsesToolBlock {
-                call_id,
-                name: name.to_owned(),
-                item_id,
+                call_id: incoming_call_id.map(str::to_owned),
+                name: incoming_name.map(str::to_owned),
+                item_id: incoming_item_id.map(str::to_owned),
                 accumulated_args,
-                done_seen: false,
-                item_incomplete: matches!(item_status, Some("in_progress" | "incomplete")),
-                item_completed_status: item_status == Some("completed"),
+                args_present,
+                args_was_null,
+                args_finalized: is_final,
+                state,
+                explicit_in_progress,
             },
         );
         Ok(())
     }
 
     fn resolve_tool_output_index(&self, event: &Value) -> Result<usize, String> {
+        let event_item_id = event
+            .get("item_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         if let Some(output_index) = event
             .get("output_index")
             .and_then(Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
         {
-            if self.tool_blocks.contains_key(&output_index) {
+            if let Some(block) = self.tool_blocks.get(&output_index) {
+                if let (Some(expected_id), Some(actual_id)) =
+                    (block.item_id.as_deref(), event_item_id)
+                {
+                    if expected_id != actual_id {
+                        return Err(format!(
+                            "Conflicting item_id for output_index {output_index} in function_call_arguments event"
+                        ));
+                    }
+                }
                 return Ok(output_index);
             }
         }
-        if let Some(item_id) = event.get("item_id").and_then(Value::as_str) {
+        if let Some(item_id) = event_item_id {
             if let Some((idx, _)) = self
                 .tool_blocks
                 .iter()
@@ -1402,78 +1667,60 @@ impl ResponsesStreamTranslator {
             return Ok(());
         }
 
+        if truncated {
+            // Strict safety policy (P0-2): on max_output_tokens or content_filter,
+            // discard the entire buffered tool batch unconditionally.
+            self.saw_truncated_tool = true;
+            self.has_tool_use = false;
+            self.tool_call_count = 0;
+            self.tool_blocks.clear();
+            self.total_tool_arg_bytes = 0;
+            return Ok(());
+        }
+
         let mut ordered_indices: Vec<usize> = self.tool_blocks.keys().copied().collect();
         ordered_indices.sort_unstable();
 
-        if truncated {
-            // Check whether ANY tool block is incomplete/truncated.
-            let any_truncated = ordered_indices.iter().any(|idx| {
-                let b = &self.tool_blocks[idx];
-                b.item_incomplete
-                    || (b.accumulated_args.trim().is_empty() && !b.done_seen)
-                    || parse_tool_arguments_object(&b.accumulated_args).is_err()
-            });
-            if any_truncated {
-                // Never emit unvalidated/partial tools or fabricate `{}` on truncation.
-                self.saw_truncated_tool = true;
-                self.has_tool_use = false;
-                self.tool_call_count = 0;
-                return Ok(());
+        // Completed response: validate EVERY tool block strictly before queueing any.
+        for idx in &ordered_indices {
+            let b = &self.tool_blocks[idx];
+            if b.name.is_none() {
+                return Err("Upstream Responses function_call item is missing 'name'".to_string());
             }
-        } else {
-            // Completed response: validate EVERY tool block strictly before emitting any.
-            for idx in &ordered_indices {
-                let b = &self.tool_blocks[idx];
-                if b.item_incomplete && !b.item_completed_status {
-                    return Err(
-                        "Upstream Responses returned an incomplete function_call in a completed response"
-                            .to_string(),
-                    );
-                }
-                parse_tool_arguments_object(&b.accumulated_args)?;
+            if b.state == ToolLifecycleState::Incomplete
+                || (b.state == ToolLifecycleState::InProgress && b.explicit_in_progress)
+            {
+                return Err(
+                    "Upstream Responses returned an incomplete function_call in a completed response"
+                        .to_string(),
+                );
             }
+            if b.args_was_null {
+                return Err("Upstream tool call 'arguments' is null".to_string());
+            }
+            if !b.args_present {
+                return Err("Upstream tool call is missing 'arguments' field".to_string());
+            }
+            parse_tool_arguments_object(&b.accumulated_args)?;
         }
 
+        // Move validated tool argument buffers into the lazy chunked emitter without copying.
+        let mut blocks = std::mem::take(&mut self.tool_blocks);
+        self.total_tool_arg_bytes = 0;
         for idx in ordered_indices {
-            let block = &self.tool_blocks[&idx];
+            let block = blocks.swap_remove(&idx).unwrap();
             let anthropic_index = self.next_content_index;
             self.next_content_index += 1;
-            let partial_json = if block.accumulated_args.trim().is_empty() {
-                "{}"
-            } else {
-                block.accumulated_args.as_str()
-            };
-            push_anthropic_event(
-                events,
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": anthropic_index,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": block.call_id,
-                        "name": block.name,
-                        "input": {}
-                    }
-                }),
-            )?;
-            push_anthropic_event(
-                events,
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": anthropic_index,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": partial_json
-                    }
-                }),
-            )?;
-            push_anthropic_event(
-                events,
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": anthropic_index}),
-            )?;
+            let call_id = block
+                .call_id
+                .or(block.item_id)
+                .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
+            self.pending_emitter.push_tool(
+                anthropic_index,
+                call_id,
+                block.name.unwrap_or_default(),
+                block.accumulated_args,
+            );
             self.has_tool_use = true;
             self.tool_call_count += 1;
         }
@@ -1486,19 +1733,28 @@ impl ResponsesStreamTranslator {
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
         self.final_stop_reason = Some(stop_reason.to_owned());
-        push_anthropic_event(
-            events,
-            "message_delta",
-            json!({
+        let delta_ev = Event::default()
+            .event("message_delta")
+            .json_data(json!({
                 "type": "message_delta",
                 "delta": {
                     "stop_reason": stop_reason,
                     "stop_sequence": Value::Null
                 },
                 "usage": map_responses_usage(self.usage.as_ref())
-            }),
-        )?;
-        push_anthropic_event(events, "message_stop", json!({"type": "message_stop"}))?;
+            }))
+            .map_err(|err| err.to_string())?;
+        let stop_ev = Event::default()
+            .event("message_stop")
+            .json_data(json!({"type": "message_stop"}))
+            .map_err(|err| err.to_string())?;
+        if self.pending_emitter.is_empty() {
+            events.push(delta_ev);
+            events.push(stop_ev);
+        } else {
+            self.pending_emitter.push_terminal_event(delta_ev);
+            self.pending_emitter.push_terminal_event(stop_ev);
+        }
         self.finished = true;
         Ok(())
     }

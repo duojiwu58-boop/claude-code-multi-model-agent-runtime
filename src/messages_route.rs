@@ -82,12 +82,30 @@ fn normalize_identity_label(identity: &str) -> String {
 }
 
 // Only correct the client's own declarations at the start of system lines.
-// Quoted examples, conversation history and tool output belong to the caller.
+// Quoted examples, fenced code blocks, conversation history and tool output belong to the caller.
 fn correct_client_declarations(text: &mut String, label: &str) {
     const CLI: &str = "You are Claude Code, Anthropic's official CLI for Claude";
     const SDK: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK";
     let mut updated = String::new();
+    let mut fence_char: Option<(char, usize)> = None;
     for line in text.split_inclusive('\n') {
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+        if let Some((fc, flen)) = fence_char {
+            let count = trimmed_start.chars().take_while(|c| *c == fc).count();
+            if count >= flen && trimmed_start[count..].trim().is_empty() {
+                fence_char = None;
+            }
+            updated.push_str(line);
+            continue;
+        }
+        if let Some(first) = trimmed_start.chars().next().filter(|c| *c == '`' || *c == '~') {
+            let count = trimmed_start.chars().take_while(|c| *c == first).count();
+            if count >= 3 {
+                fence_char = Some((first, count));
+                updated.push_str(line);
+                continue;
+            }
+        }
         let mut rest = line;
         if let Some(tail) = line.strip_prefix(CLI).or_else(|| line.strip_prefix(SDK)) {
             updated.push_str(&format!(

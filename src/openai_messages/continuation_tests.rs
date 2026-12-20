@@ -497,6 +497,7 @@ async fn http_json_and_sse_preserve_reasoning_and_count_the_actual_replayed_inpu
             listen: "127.0.0.1:18787".parse().unwrap(),
             gemini_proxy: None,
             admin_state_lock: Default::default(),
+            deep_probe_in_flight: Default::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

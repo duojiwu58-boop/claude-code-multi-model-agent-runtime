@@ -227,6 +227,7 @@ struct AppState {
     // Startup environment fallback; reload reads the current persisted override.
     gemini_proxy: Option<String>,
     admin_state_lock: tokio::sync::Mutex<()>,
+    deep_probe_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Default)]

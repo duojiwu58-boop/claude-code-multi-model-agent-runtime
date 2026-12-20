@@ -1824,12 +1824,10 @@ impl ResponsesStreamTranslator {
                             block.args_was_null = false;
                         }
                     }
-                    Some(None) => {
-                        if block.args_present {
-                            block.args_was_null = true;
-                        }
+                    Some(None) if block.args_present => {
+                        block.args_was_null = true;
                     }
-                    None => {}
+                    Some(None) | None => {}
                 }
             }
             return Ok(());
@@ -2042,7 +2040,7 @@ impl ResponsesStreamTranslator {
         // Move validated tool argument buffers into the lazy chunked emitter without copying.
         let mut blocks = std::mem::take(&mut self.tool_blocks);
         self.total_tool_arg_bytes = 0;
-        for (idx, call_id) in ordered_indices.into_iter().zip(resolved_ids.into_iter()) {
+        for (idx, call_id) in ordered_indices.into_iter().zip(resolved_ids) {
             let block = blocks.swap_remove(&idx).unwrap();
             let anthropic_index = self.next_content_index;
             self.next_content_index += 1;

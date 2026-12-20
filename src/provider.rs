@@ -461,6 +461,7 @@ fn restore_profile_settings(profiles: &mut [ProviderProfile], state_path: &Path)
     restore_profile_settings_checked(profiles, &[], state_path).active_file
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn restore_profile_settings_checked(
     profiles: &mut [ProviderProfile],
     failed_profiles: &[ProfileLoadFailure],

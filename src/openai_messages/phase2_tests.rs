@@ -1098,14 +1098,22 @@ async fn phase2_d_deep_probe_status_matrix_isolation_concurrency_and_effort_cont
                     .into_response();
                 }
 
+                let challenge = super::phase3_tests::extract_challenge_token(&body);
                 let is_chat = path.ends_with("/chat/completions");
                 if body["stream"] == true {
+                    let ok_reply = challenge.unwrap_or_else(|| "STREAM_OK".into());
                     let sse = match m.sse_mode {
                         "incomplete" => {
                             if is_chat {
-                                "data: {\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"STREAM_OK\"}}]}\n\n".to_string()
+                                format!(
+                                    "data: {}\n\n",
+                                    json!({"model": ret_model, "choices": [{"delta": {"content": ok_reply}}]})
+                                )
                             } else {
-                                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"STREAM_OK\"}\n\n".to_string()
+                                format!(
+                                    "data: {}\n\n",
+                                    json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": ok_reply})
+                                )
                             }
                         }
                         "fake_string" => {
@@ -1124,12 +1132,12 @@ async fn phase2_d_deep_probe_status_matrix_isolation_concurrency_and_effort_cont
                             if is_chat {
                                 format!(
                                     "data: {}\n\ndata: [DONE]\n\n",
-                                    json!({"model": ret_model, "choices": [{"delta": {"content": "STREAM_OK"}, "finish_reason": "stop"}]})
+                                    json!({"model": ret_model, "choices": [{"delta": {"content": ok_reply}, "finish_reason": "stop"}]})
                                 )
                             } else {
                                 format!(
                                     "data: {}\n\ndata: {}\n\n",
-                                    json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "STREAM_OK"}),
+                                    json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": ok_reply}),
                                     json!({"type": "response.completed", "response": {"status": "completed", "model": ret_model}})
                                 )
                             }
@@ -1160,31 +1168,35 @@ async fn phase2_d_deep_probe_status_matrix_isolation_concurrency_and_effort_cont
                         body["input"].as_array().unwrap().iter().any(|x| x["type"] == "function_call_output")
                     };
                     if !has_tool_out {
+                        let arg_val = challenge.unwrap_or_else(|| "ping".into());
+                        let args = json!({"value": arg_val}).to_string();
                         if is_chat {
                             return Json(json!({
                                 "model": ret_model,
-                                "choices": [{"message": {"role": "assistant", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "echo_probe", "arguments": "{\"value\":\"ping\"}"}}]}, "finish_reason": "tool_calls"}]
+                                "choices": [{"message": {"role": "assistant", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "echo_probe", "arguments": args}}]}, "finish_reason": "tool_calls"}]
                             })).into_response();
                         }
                         let mut output = Vec::new();
                         if m.include_reasoning {
                             output.push(json!({"type": "reasoning", "id": "rs1", "summary": [], "encrypted_content": "enc_p"}));
                         }
-                        output.push(json!({"type": "function_call", "id": "fc1", "call_id": "tc1", "name": "echo_probe", "status": "completed", "arguments": "{\"value\":\"ping\"}"}));
+                        output.push(json!({"type": "function_call", "id": "fc1", "call_id": "tc1", "name": "echo_probe", "status": "completed", "arguments": args}));
                         return Json(json!({"status": "completed", "model": ret_model, "output": output})).into_response();
                     }
+                    let reply = challenge.unwrap_or_else(|| "pong".into());
                     return if is_chat {
-                        Json(json!({"model": ret_model, "choices": [{"message": {"role": "assistant", "content": "Confirmed pong."}, "finish_reason": "stop"}]})).into_response()
+                        Json(json!({"model": ret_model, "choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]})).into_response()
                     } else {
-                        Json(json!({"status": "completed", "model": ret_model, "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Confirmed pong."}]}]})).into_response()
+                        Json(json!({"status": "completed", "model": ret_model, "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}]})).into_response()
                     };
                 }
 
                 // Generic JSON / effort check
+                let reply = challenge.unwrap_or_else(|| "READY".into());
                 if is_chat {
-                    Json(json!({"model": ret_model, "choices": [{"message": {"role": "assistant", "content": "READY"}, "finish_reason": "stop"}]})).into_response()
+                    Json(json!({"model": ret_model, "choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]})).into_response()
                 } else {
-                    Json(json!({"status": "completed", "model": ret_model, "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "READY"}]}]})).into_response()
+                    Json(json!({"status": "completed", "model": ret_model, "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}]})).into_response()
                 }
             }
         });

@@ -1,6 +1,14 @@
+// Explicitly coordinated capacity hierarchy:
+// - Logical tool argument limits: 8 MiB per tool, 16 MiB cumulative per request, 256 tool blocks.
+// - Upstream transport framing limits (24 MiB): sized above logical tool limits so a legal
+//   8 MiB tool argument (even with heavy JSON escaping + SSE/JSON envelope metadata) or normal
+//   multi-tool batch completes cleanly through SseFrameDecoder and non-streaming response reads,
+//   while still keeping peak transport memory strictly bounded.
+// - Downstream SSE chunking target: 16 KiB JSON-escaped payload per `input_json_delta` event.
 const MAX_MESSAGES_REQUEST_BYTES: usize = 64 * 1024 * 1024;
-const MAX_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_UPSTREAM_SSE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UPSTREAM_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_UPSTREAM_SSE_LINE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_UPSTREAM_SSE_EVENT_BYTES: usize = 24 * 1024 * 1024;
 const MAX_STREAMED_TOOL_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_TOOL_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUFFERED_TOOL_BLOCKS: usize = 256;
@@ -492,27 +500,68 @@ pub(super) fn estimate_wire_input_tokens(wire: &Value) -> u64 {
         .max(1)
 }
 
-pub(super) async fn read_response_bytes_limited_with_timeout(
+pub(super) enum ReadResponseError {
+    Timeout(String),
+    BodyTooLarge(String),
+    Transport(String),
+}
+
+impl ReadResponseError {
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::Timeout(m) | Self::BodyTooLarge(m) | Self::Transport(m) => m,
+        }
+    }
+}
+
+pub(super) async fn read_response_bytes_limited_with_deadline(
     response: reqwest::Response,
     limit: usize,
     idle_timeout: Duration,
-) -> Result<Vec<u8>, String> {
+    hard_deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<u8>, ReadResponseError> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
-        return Err(format!("Upstream response body exceeds {limit} bytes"));
+        return Err(ReadResponseError::BodyTooLarge(format!(
+            "Upstream response body exceeds {limit} bytes"
+        )));
     }
-    let mut body = Vec::new();
-    let mut stream = Box::pin(upstream_with_idle_timeout(response.bytes_stream(), idle_timeout));
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| format!("Cannot read upstream response body: {err}"))?;
-        if body.len().saturating_add(chunk.len()) > limit {
-            return Err(format!("Upstream response body exceeds {limit} bytes"));
+    let read_fut = async move {
+        let mut body = Vec::new();
+        let mut stream = Box::pin(upstream_with_idle_timeout(response.bytes_stream(), idle_timeout));
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| {
+                if err.kind() == std::io::ErrorKind::TimedOut {
+                    ReadResponseError::Timeout(format!(
+                        "Upstream response body timed out: {err}"
+                    ))
+                } else {
+                    ReadResponseError::Transport(format!(
+                        "Cannot read upstream response body: {err}"
+                    ))
+                }
+            })?;
+            if body.len().checked_add(chunk.len()).is_none_or(|len| len > limit) {
+                return Err(ReadResponseError::BodyTooLarge(format!(
+                    "Upstream response body exceeds {limit} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
+        Ok(body)
+    };
+    if let Some(deadline) = hard_deadline {
+        match tokio::time::timeout_at(deadline, read_fut).await {
+            Ok(result) => result,
+            Err(_) => Err(ReadResponseError::Timeout(
+                "Upstream response body exceeded overall deadline".to_string(),
+            )),
+        }
+    } else {
+        read_fut.await
     }
-    Ok(body)
 }
 
 pub(super) fn extract_system_prompt(request: &Value) -> Result<Option<String>, String> {
@@ -1002,22 +1051,45 @@ pub(super) struct SseFrame {
 }
 
 impl SseFrameDecoder {
+    pub(super) fn clear(&mut self) {
+        self.line_buf.clear();
+        self.line_buf.shrink_to_fit();
+        self.event_name = None;
+        self.data_lines.clear();
+        self.data_lines.shrink_to_fit();
+        self.data_bytes = 0;
+    }
+
     pub(super) fn push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<SseFrame>, String> {
         let mut frames = Vec::new();
         let mut cursor = 0;
         while let Some(rel_nl) = bytes[cursor..].iter().position(|b| *b == b'\n') {
             let nl = cursor + rel_nl;
-            self.extend_line_buf(&bytes[cursor..nl])?;
+            if let Err(err) = self.extend_line_buf(&bytes[cursor..nl]) {
+                self.clear();
+                return Err(err);
+            }
             let mut raw_line = std::mem::take(&mut self.line_buf);
             if raw_line.last() == Some(&b'\r') {
                 raw_line.pop();
             }
-            let line = String::from_utf8(raw_line)
-                .map_err(|err| format!("Invalid UTF-8 in upstream SSE stream: {err}"))?;
-            self.process_line(&line, &mut frames)?;
+            let line = match String::from_utf8(raw_line) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.clear();
+                    return Err(format!("Invalid UTF-8 in upstream SSE stream: {err}"));
+                }
+            };
+            if let Err(err) = self.process_line(&line, &mut frames) {
+                self.clear();
+                return Err(err);
+            }
             cursor = nl + 1;
         }
-        self.extend_line_buf(&bytes[cursor..])?;
+        if let Err(err) = self.extend_line_buf(&bytes[cursor..]) {
+            self.clear();
+            return Err(err);
+        }
         Ok(frames)
     }
 
@@ -1028,9 +1100,19 @@ impl SseFrameDecoder {
             if raw_line.last() == Some(&b'\r') {
                 raw_line.pop();
             }
-            let line = String::from_utf8(raw_line)
-                .map_err(|err| format!("Invalid UTF-8 at end of upstream SSE stream: {err}"))?;
-            self.process_line(&line, &mut frames)?;
+            let line = match String::from_utf8(raw_line) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.clear();
+                    return Err(format!(
+                        "Invalid UTF-8 at end of upstream SSE stream: {err}"
+                    ));
+                }
+            };
+            if let Err(err) = self.process_line(&line, &mut frames) {
+                self.clear();
+                return Err(err);
+            }
         }
         self.flush(&mut frames);
         Ok(frames)
@@ -1041,10 +1123,10 @@ impl SseFrameDecoder {
             .line_buf
             .len()
             .checked_add(slice.len())
-            .is_none_or(|len| len > MAX_UPSTREAM_SSE_BUFFER_BYTES)
+            .is_none_or(|len| len > MAX_UPSTREAM_SSE_LINE_BYTES)
         {
             return Err(format!(
-                "Upstream SSE line exceeds {MAX_UPSTREAM_SSE_BUFFER_BYTES} bytes"
+                "Upstream SSE line exceeds {MAX_UPSTREAM_SSE_LINE_BYTES} bytes"
             ));
         }
         self.line_buf.extend_from_slice(slice);
@@ -1071,10 +1153,10 @@ impl SseFrameDecoder {
                 .data_bytes
                 .checked_add(sep)
                 .and_then(|n| n.checked_add(data.len()))
-                .is_none_or(|len| len > MAX_UPSTREAM_SSE_BUFFER_BYTES)
+                .is_none_or(|len| len > MAX_UPSTREAM_SSE_EVENT_BYTES)
             {
                 return Err(format!(
-                    "Upstream SSE event exceeds {MAX_UPSTREAM_SSE_BUFFER_BYTES} bytes"
+                    "Upstream SSE event exceeds {MAX_UPSTREAM_SSE_EVENT_BYTES} bytes"
                 ));
             }
             self.data_bytes += sep + data.len();
@@ -1085,9 +1167,15 @@ impl SseFrameDecoder {
 
     fn flush(&mut self, frames: &mut Vec<SseFrame>) {
         if !self.data_lines.is_empty() {
+            // Avoid an extra full-frame allocation/copy for the common single-line SSE frame.
+            let data = if self.data_lines.len() == 1 {
+                self.data_lines.pop().unwrap()
+            } else {
+                std::mem::take(&mut self.data_lines).join("\n")
+            };
             frames.push(SseFrame {
                 event: self.event_name.take(),
-                data: std::mem::take(&mut self.data_lines).join("\n"),
+                data,
             });
             self.data_bytes = 0;
         } else {

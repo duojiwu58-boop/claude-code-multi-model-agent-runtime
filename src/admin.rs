@@ -885,6 +885,55 @@ fn validate_probe_response(
     }
 }
 
+fn is_model_snapshot_or_version_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    if matches!(suffix, "latest" | "preview" | "exp" | "stable") {
+        return true;
+    }
+    // Strip optional trailing `-preview` / `-exp` qualifier for dated snapshots.
+    let core = suffix
+        .strip_suffix("-preview")
+        .or_else(|| suffix.strip_suffix("-exp"))
+        .unwrap_or(suffix);
+    // Dated snapshots: YYYY-MM-DD
+    if core.len() == 10 {
+        let b = core.as_bytes();
+        if b[4] == b'-'
+            && b[7] == b'-'
+            && b[0..4].iter().all(u8::is_ascii_digit)
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    // Compact dates / numbered revisions: YYYYMMDD, MMDD (e.g. 0613, 0125), 001..999
+    if matches!(core.len(), 3 | 4 | 8) && core.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // Preview with date: preview-YYYY-MM-DD / preview-MMDD / exp-MMDD
+    if let Some(rest) = core
+        .strip_prefix("preview-")
+        .or_else(|| core.strip_prefix("exp-"))
+    {
+        return is_model_snapshot_or_version_suffix(rest);
+    }
+    // Explicit version tags: v1, v2, v1.0, v2.1 (never tier names like mini/nano/lite/turbo)
+    if let Some(ver) = core.strip_prefix('v') {
+        if !ver.is_empty()
+            && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && ver.bytes().any(|b| b.is_ascii_digit())
+            && !ver.starts_with('.')
+            && !ver.ends_with('.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn classify_model_match(configured: &str, returned: Option<&str>) -> &'static str {
     let Some(returned) = returned.map(str::trim).filter(|s| !s.is_empty()) else {
         return "unreported";
@@ -894,15 +943,37 @@ fn classify_model_match(configured: &str, returned: Option<&str>) -> &'static st
     if cfg == ret {
         return "exact";
     }
-    if ret.starts_with(&format!("{cfg}-"))
-        || ret.starts_with(&format!("{cfg}."))
-        || ret.starts_with(&format!("{cfg}:"))
-        || cfg.starts_with(&format!("{ret}-"))
-        || ret.rsplit_once('/').is_some_and(|(_, tail)| {
-            tail == cfg || tail.starts_with(&format!("{cfg}-"))
-        })
-    {
+    // Strip optional gateway/provider namespace prefixes (e.g. "openai/gpt-6.3-astra",
+    // "models/gemini-4-neon") before comparing canonical model identifiers.
+    let cfg_tail = cfg.rsplit_once('/').map_or(cfg.as_str(), |(_, tail)| tail);
+    let ret_tail = ret.rsplit_once('/').map_or(ret.as_str(), |(_, tail)| tail);
+    if cfg_tail == ret_tail {
         return "snapshot_or_alias";
+    }
+    // Only recognize dated snapshots, revision numbers, or explicit version tags as
+    // snapshot_or_alias — NEVER classify distinct model tiers (e.g. gpt-4o -> gpt-4o-mini
+    // or gpt-6.3-astra -> gpt-6.3-astra-mini) as snapshots.
+    if let Some(rest) = ret_tail.strip_prefix(cfg_tail) {
+        if let Some(suffix) = rest
+            .strip_prefix('-')
+            .or_else(|| rest.strip_prefix(':'))
+            .or_else(|| rest.strip_prefix('@'))
+        {
+            if is_model_snapshot_or_version_suffix(suffix) {
+                return "snapshot_or_alias";
+            }
+        }
+    }
+    if let Some(rest) = cfg_tail.strip_prefix(ret_tail) {
+        if let Some(suffix) = rest
+            .strip_prefix('-')
+            .or_else(|| rest.strip_prefix(':'))
+            .or_else(|| rest.strip_prefix('@'))
+        {
+            if is_model_snapshot_or_version_suffix(suffix) {
+                return "snapshot_or_alias";
+            }
+        }
     }
     "unexpected_substitution"
 }

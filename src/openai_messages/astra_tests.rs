@@ -1085,15 +1085,17 @@ async fn p2_diagnostics_privacy_and_deep_compatibility_probe_isolation() {
             )
                 .into_response();
         }
+        let challenge = super::phase3_tests::extract_challenge_token(&body);
         if body["stream"] == true {
+            let reply = challenge.unwrap_or_else(|| "STREAM_OK".into());
             let resp = json!({
                 "id": "resp_sse", "object": "response", "status": "completed", "model": "gpt-6.3-astra-2026-12-01",
-                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "STREAM_OK"}]}],
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}],
                 "usage": {"input_tokens": 15, "output_tokens": 5}
             });
             let sse = format!(
                 "data: {}\n\ndata: {}\n\n",
-                json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "STREAM_OK"}),
+                json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": reply}),
                 json!({"type": "response.completed", "response": resp})
             );
             return ([("content-type", "text/event-stream")], sse).into_response();
@@ -1113,28 +1115,32 @@ async fn p2_diagnostics_privacy_and_deep_compatibility_probe_isolation() {
                 .iter()
                 .any(|i| i["type"] == "function_call_output");
             if !has_tool_out {
+                let arg_val = challenge.unwrap_or_else(|| "ping".into());
+                let args = json!({"value": arg_val}).to_string();
                 return Json(json!({
                     "id": "resp_t1", "object": "response", "status": "completed", "model": "gpt-6.3-astra",
                     "output": [
                         {"type": "reasoning", "id": "rs_probe", "summary": [], "encrypted_content": "enc_probe_secret"},
-                        {"type": "function_call", "id": "fc_p", "call_id": "call_p1", "name": "echo_probe", "arguments": "{\"value\":\"ping\"}"}
+                        {"type": "function_call", "id": "fc_p", "call_id": "call_p1", "name": "echo_probe", "arguments": args}
                     ],
                     "usage": {"input_tokens": 40, "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 20}}
                 }))
                 .into_response();
             }
+            let reply = challenge.unwrap_or_else(|| "pong".into());
             return Json(json!({
                 "id": "resp_t2", "object": "response", "status": "completed", "model": "gpt-6.3-astra",
-                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "pong received"}]}],
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}],
                 "usage": {"input_tokens": 60, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 15}}
             }))
             .into_response();
         }
+        let reply = challenge.unwrap_or_else(|| "READY".into());
         Json(json!({
             "id": "resp_basic", "object": "response", "status": "completed", "model": "gpt-6.3-astra-2026-12-01",
             "output": [
                 {"type": "reasoning", "id": "rs_b", "summary": [], "encrypted_content": "TOP_SECRET_ENCRYPTED_REASONING"},
-                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "READY"}]}
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}
             ],
             "usage": {
                 "input_tokens": 50,

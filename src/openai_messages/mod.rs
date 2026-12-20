@@ -225,6 +225,32 @@ async fn handle_count_tokens_detailed(
     diagnostics: Arc<RwLock<OpenAiDiagnosticsStore>>,
     timeout: Duration,
 ) -> (Response, Option<String>) {
+    handle_count_tokens_with_deadline(
+        profile,
+        key,
+        request,
+        client_system,
+        session,
+        cache,
+        diagnostics,
+        timeout,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_count_tokens_with_deadline(
+    profile: &ProviderProfile,
+    key: &str,
+    request: &Value,
+    client_system: Option<String>,
+    session: Option<&str>,
+    cache: Arc<RwLock<ResponsesContinuationCache>>,
+    diagnostics: Arc<RwLock<OpenAiDiagnosticsStore>>,
+    timeout: Duration,
+    hard_deadline: Option<tokio::time::Instant>,
+) -> (Response, Option<String>) {
     let started = Instant::now();
     let is_responses = profile.creation_path == "responses";
     let effective_effort = profile.effective_openai_effort().unwrap_or("default").to_owned();
@@ -318,6 +344,11 @@ async fn handle_count_tokens_detailed(
         }
     };
 
+    let count_deadline = match hard_deadline {
+        Some(dl) => (tokio::time::Instant::now() + timeout).min(dl),
+        None => tokio::time::Instant::now() + timeout,
+    };
+
     let native_count = async {
         let response = apply_provider_credential(profile.client.post(count_url), profile, key)
             .json(&wire)
@@ -334,13 +365,17 @@ async fn handle_count_tokens_detailed(
         if !status.is_success() {
             return Err(format!("upstream_http_{}", status.as_u16()));
         }
-        let bytes = read_response_bytes_limited_with_timeout(
+        let bytes = read_response_bytes_limited_with_deadline(
             response,
             MAX_UPSTREAM_RESPONSE_BYTES,
             timeout,
+            Some(count_deadline),
         )
         .await
-        .map_err(|_| "read_error".to_string())?;
+        .map_err(|err| match err {
+            ReadResponseError::Timeout(_) => "timeout".to_string(),
+            _ => "read_error".to_string(),
+        })?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| "invalid_json".to_string())?;
         let tokens = value
@@ -352,7 +387,7 @@ async fn handle_count_tokens_detailed(
     };
 
     let (tokens, source, flags, fallback_reason) =
-        match tokio::time::timeout(timeout, native_count).await {
+        match tokio::time::timeout_at(count_deadline, native_count).await {
             Ok(Ok(tokens)) => (tokens, "openai-native", Vec::new(), None),
             Ok(Err(reason)) => (
                 estimate_anthropic_input_tokens(request),
@@ -426,7 +461,7 @@ async fn handle_create_message(
     cache: Arc<RwLock<ResponsesContinuationCache>>,
     diagnostics: Arc<RwLock<OpenAiDiagnosticsStore>>,
 ) -> Response {
-    handle_create_message_with_timeout(
+    handle_create_message_with_deadline(
         profile,
         key,
         request,
@@ -435,10 +470,12 @@ async fn handle_create_message(
         cache,
         diagnostics,
         openai_response_timeout(profile),
+        None,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn handle_create_message_with_timeout(
     profile: &ProviderProfile,
@@ -449,6 +486,33 @@ async fn handle_create_message_with_timeout(
     cache: Arc<RwLock<ResponsesContinuationCache>>,
     diagnostics: Arc<RwLock<OpenAiDiagnosticsStore>>,
     timeout: Duration,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + timeout;
+    handle_create_message_with_deadline(
+        profile,
+        key,
+        request,
+        client_system,
+        session,
+        cache,
+        diagnostics,
+        timeout,
+        Some(deadline),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_create_message_with_deadline(
+    profile: &ProviderProfile,
+    key: &str,
+    request: &Value,
+    client_system: Option<String>,
+    session: Option<&str>,
+    cache: Arc<RwLock<ResponsesContinuationCache>>,
+    diagnostics: Arc<RwLock<OpenAiDiagnosticsStore>>,
+    timeout: Duration,
+    hard_deadline: Option<tokio::time::Instant>,
 ) -> Response {
     let started = Instant::now();
     let stream = request
@@ -596,7 +660,11 @@ async fn handle_create_message_with_timeout(
     let send = apply_provider_credential(profile.client.post(url), profile, key)
         .json(&wire)
         .send();
-    let upstream = match tokio::time::timeout(timeout, send).await {
+    let header_deadline = match hard_deadline {
+        Some(dl) => (tokio::time::Instant::now() + timeout).min(dl),
+        None => tokio::time::Instant::now() + timeout,
+    };
+    let upstream = match tokio::time::timeout_at(header_deadline, send).await {
         Ok(Ok(resp)) => resp,
         Err(_) => {
             diagnostics
@@ -706,10 +774,11 @@ async fn handle_create_message_with_timeout(
     let status = upstream.status();
     if !status.is_success() {
         let retry_after = upstream.headers().get("retry-after").cloned();
-        let bytes = read_response_bytes_limited_with_timeout(
+        let bytes = read_response_bytes_limited_with_deadline(
             upstream,
             MAX_UPSTREAM_RESPONSE_BYTES,
             timeout,
+            hard_deadline,
         )
         .await
         .unwrap_or_default();
@@ -783,15 +852,68 @@ async fn handle_create_message_with_timeout(
     }
 
     if !stream {
-        let bytes = match read_response_bytes_limited_with_timeout(
+        let bytes = match read_response_bytes_limited_with_deadline(
             upstream,
             MAX_UPSTREAM_RESPONSE_BYTES,
             timeout,
+            hard_deadline,
         )
         .await
         {
             Ok(bytes) => bytes,
-            Err(message) => return anthropic_error(StatusCode::BAD_GATEWAY, "api_error", &message),
+            Err(err) => {
+                let (http_status, category) = match &err {
+                    ReadResponseError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+                    ReadResponseError::BodyTooLarge(_) => {
+                        (StatusCode::BAD_GATEWAY, "malformed_response")
+                    }
+                    ReadResponseError::Transport(_) => (StatusCode::BAD_GATEWAY, "transport"),
+                };
+                diagnostics
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(OpenAiDiagnosticRecord {
+                        timestamp_epoch_ms: now_epoch_ms(),
+                        profile_file: profile.file_name.clone(),
+                        configured_model: profile.model.clone(),
+                        response_model: None,
+                        effective_effort,
+                        transport: profile.transport_name(),
+                        endpoint_kind: "messages",
+                        streaming: false,
+                        usage: OpenAiUsageMetrics::default(),
+                        total_ms: started.elapsed().as_millis() as u64,
+                        first_event_ms: Some(headers_ms),
+                        first_text_ms: None,
+                        continuation_status,
+                        cache_hit: continuation_status == "replayed",
+                        cache_miss_reason,
+                        replay_reset_reason,
+                        system_update_count,
+                        system_update_bytes,
+                        replay_input_estimated_tokens: build_meta.estimated_input_tokens,
+                        replay_entry_bytes,
+                        long_context_warning: build_meta.long_context_warning,
+                        returned_reasoning_items: 0,
+                        replayed_reasoning_items: replayed_items,
+                        replay_store_outcome: None,
+                        token_count_source: None,
+                        stop_reason: None,
+                        truncation_reason: None,
+                        diagnostic_flags: Vec::new(),
+                        tool_call_count: 0,
+                        structured_output: build_meta.structured_output,
+                        requested_max_tokens: build_meta.requested_max_tokens,
+                        effective_max_output_tokens: build_meta.effective_max_output_tokens,
+                        budget_expanded: build_meta.budget_expanded,
+                        budget_skipped_small_request: build_meta.budget_skipped_small_request,
+                        budget_clamped: build_meta.budget_clamped,
+                        budget_cancelled_for_context: build_meta.budget_cancelled_for_context,
+                        upstream_status: Some(status.as_u16()),
+                        error_category: Some(category),
+                    });
+                return anthropic_error(http_status, "api_error", err.message());
+            }
         };
         let value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
@@ -997,9 +1119,10 @@ async fn handle_create_message_with_timeout(
                 return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &message)
             }
         };
-        let mut response = Sse::new(build_anthropic_sse_stream(
+        let mut response = Sse::new(build_anthropic_sse_stream_with_deadline(
             upstream,
             timeout,
+            hard_deadline,
             initial,
             StreamTranslator::Responses(Box::new(translator)),
             diag_ctx,
@@ -1023,9 +1146,10 @@ async fn handle_create_message_with_timeout(
                 return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", &message)
             }
         };
-        let mut response = Sse::new(build_anthropic_sse_stream(
+        let mut response = Sse::new(build_anthropic_sse_stream_with_deadline(
             upstream,
             timeout,
+            hard_deadline,
             initial,
             StreamTranslator::Chat(Box::new(translator)),
             diag_ctx,
@@ -1202,19 +1326,22 @@ struct OpenAiSseDriver<S> {
     upstream: S,
     idle_timeout: Duration,
     idle_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    hard_deadline_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     ping_interval: Duration,
     last_downstream_emit: Instant,
     decoder: SseFrameDecoder,
     translator: StreamTranslator,
     queue: VecDeque<Event>,
     done: bool,
+    errored: bool,
+    downstream_completed: bool,
     diag: StreamDiagnosticContext,
 }
 
 impl<S> Drop for OpenAiSseDriver<S> {
     fn drop(&mut self) {
         if !self.diag.recorded {
-            let category = if self.translator.finished() {
+            let category = if self.downstream_completed {
                 None
             } else {
                 Some("cancelled")
@@ -1224,16 +1351,18 @@ impl<S> Drop for OpenAiSseDriver<S> {
     }
 }
 
-fn build_anthropic_sse_stream(
+fn build_anthropic_sse_stream_with_deadline(
     upstream: reqwest::Response,
     idle_timeout: Duration,
+    hard_deadline: Option<tokio::time::Instant>,
     initial_events: Vec<Event>,
     translator: StreamTranslator,
     diag: StreamDiagnosticContext,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
-    build_anthropic_sse_stream_from_bytes(
+    build_anthropic_sse_stream_from_bytes_with_deadline(
         upstream.bytes_stream(),
         idle_timeout,
+        hard_deadline,
         SSE_PING_INTERVAL,
         initial_events,
         translator,
@@ -1241,9 +1370,34 @@ fn build_anthropic_sse_stream(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_anthropic_sse_stream_from_bytes<S, E>(
     upstream_bytes: S,
     idle_timeout: Duration,
+    ping_interval: Duration,
+    initial_events: Vec<Event>,
+    translator: StreamTranslator,
+    diag: StreamDiagnosticContext,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static
+where
+    S: Stream<Item = Result<axum::body::Bytes, E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    build_anthropic_sse_stream_from_bytes_with_deadline(
+        upstream_bytes,
+        idle_timeout,
+        None,
+        ping_interval,
+        initial_events,
+        translator,
+        diag,
+    )
+}
+
+fn build_anthropic_sse_stream_from_bytes_with_deadline<S, E>(
+    upstream_bytes: S,
+    idle_timeout: Duration,
+    hard_deadline: Option<tokio::time::Instant>,
     ping_interval: Duration,
     initial_events: Vec<Event>,
     translator: StreamTranslator,
@@ -1258,12 +1412,15 @@ where
         upstream: Box::pin(upstream_bytes),
         idle_timeout,
         idle_deadline: Box::pin(tokio::time::sleep_until(now + idle_timeout)),
+        hard_deadline_sleep: hard_deadline.map(|dl| Box::pin(tokio::time::sleep_until(dl))),
         ping_interval,
         last_downstream_emit: Instant::now(),
         decoder: SseFrameDecoder::default(),
         translator,
         queue: initial_events.into_iter().collect(),
         done: false,
+        errored: false,
+        downstream_completed: false,
         diag,
     };
 
@@ -1271,15 +1428,33 @@ where
         loop {
             if let Some(event) = driver.queue.pop_front() {
                 driver.last_downstream_emit = Instant::now();
+                if driver.done
+                    && !driver.errored
+                    && driver.queue.is_empty()
+                    && !driver.translator.has_pending_events()
+                {
+                    driver.downstream_completed = true;
+                    driver.diag.flush(&driver.translator, None);
+                }
                 return Some((Ok(event), driver));
             }
             match driver.translator.next_pending_event() {
                 Ok(Some(event)) => {
                     driver.last_downstream_emit = Instant::now();
+                    if driver.done
+                        && !driver.errored
+                        && driver.queue.is_empty()
+                        && !driver.translator.has_pending_events()
+                    {
+                        driver.downstream_completed = true;
+                        driver.diag.flush(&driver.translator, None);
+                    }
                     return Some((Ok(event), driver));
                 }
                 Ok(None) => {}
                 Err(message) => {
+                    driver.errored = true;
+                    driver.decoder.clear();
                     driver.diag.flush(&driver.translator, Some("stream_error"));
                     driver.done = true;
                     driver.last_downstream_emit = Instant::now();
@@ -1287,10 +1462,14 @@ where
                 }
             }
             if driver.done {
+                if !driver.errored && !driver.diag.recorded {
+                    driver.downstream_completed = true;
+                    driver.diag.flush(&driver.translator, None);
+                }
                 return None;
             }
             // Emit periodic Anthropic ping during long silent buffering (e.g. reasoning or
-            // large tool argument deltas) WITHOUT resetting `idle_deadline`.
+            // large tool argument deltas) WITHOUT resetting `idle_deadline` or `hard_deadline_sleep`.
             if !driver.ping_interval.is_zero()
                 && driver.last_downstream_emit.elapsed() >= driver.ping_interval
             {
@@ -1308,6 +1487,7 @@ where
             tokio::pin!(ping_sleep);
 
             enum Step<B, E> {
+                HardDeadlineTimedOut,
                 IdleTimedOut,
                 Upstream(Option<Result<B, E>>),
                 PingDue,
@@ -1315,13 +1495,32 @@ where
 
             let step = tokio::select! {
                 biased;
+                _ = async {
+                    if let Some(sleep) = driver.hard_deadline_sleep.as_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => Step::HardDeadlineTimedOut,
                 _ = &mut driver.idle_deadline => Step::IdleTimedOut,
                 item = driver.upstream.next() => Step::Upstream(item),
                 _ = &mut ping_sleep, if !driver.ping_interval.is_zero() => Step::PingDue,
             };
 
             match step {
+                Step::HardDeadlineTimedOut => {
+                    driver.errored = true;
+                    driver.decoder.clear();
+                    driver.diag.flush(&driver.translator, Some("timeout"));
+                    driver.queue.push_back(anthropic_stream_error_event(
+                        "api_error",
+                        "Upstream stream exceeded overall deadline",
+                    ));
+                    driver.done = true;
+                }
                 Step::IdleTimedOut => {
+                    driver.errored = true;
+                    driver.decoder.clear();
                     driver.diag.flush(&driver.translator, Some("timeout"));
                     driver.queue.push_back(anthropic_stream_error_event(
                         "api_error",
@@ -1334,7 +1533,8 @@ where
                     return Some((Ok(anthropic_ping_event()), driver));
                 }
                 Step::Upstream(Some(Ok(bytes))) => {
-                    // Only actual upstream bytes reset the upstream idle timeout.
+                    // Only actual upstream bytes reset the upstream idle timeout
+                    // (and NEVER reset `hard_deadline_sleep`).
                     driver
                         .idle_deadline
                         .as_mut()
@@ -1346,12 +1546,13 @@ where
                                     Ok(events) => {
                                         driver.queue.extend(events);
                                         if driver.translator.finished() {
-                                            driver.diag.flush(&driver.translator, None);
                                             driver.done = true;
                                             break;
                                         }
                                     }
                                     Err(message) => {
+                                        driver.errored = true;
+                                        driver.decoder.clear();
                                         driver
                                             .diag
                                             .flush(&driver.translator, Some("stream_error"));
@@ -1366,6 +1567,8 @@ where
                             }
                         }
                         Err(message) => {
+                            driver.errored = true;
+                            driver.decoder.clear();
                             driver
                                 .diag
                                 .flush(&driver.translator, Some("malformed_response"));
@@ -1377,6 +1580,8 @@ where
                     }
                 }
                 Step::Upstream(Some(Err(err))) => {
+                    driver.errored = true;
+                    driver.decoder.clear();
                     driver.diag.flush(&driver.translator, Some("transport"));
                     driver.queue.push_back(anthropic_stream_error_event(
                         "api_error",
@@ -1394,11 +1599,11 @@ where
                                     Ok(events) => {
                                         driver.queue.extend(events);
                                         if driver.translator.finished() {
-                                            driver.diag.flush(&driver.translator, None);
                                             break;
                                         }
                                     }
                                     Err(message) => {
+                                        driver.errored = true;
                                         driver
                                             .diag
                                             .flush(&driver.translator, Some("stream_error"));
@@ -1415,9 +1620,9 @@ where
                                 match driver.translator.finish_eof_lazy() {
                                     Ok(events) => {
                                         driver.queue.extend(events);
-                                        driver.diag.flush(&driver.translator, None);
                                     }
                                     Err(message) => {
+                                        driver.errored = true;
                                         driver
                                             .diag
                                             .flush(&driver.translator, Some("premature_eof"));
@@ -1427,11 +1632,10 @@ where
                                         ));
                                     }
                                 }
-                            } else if !failed && !driver.translator.has_pending_events() {
-                                driver.diag.flush(&driver.translator, None);
                             }
                         }
                         Err(message) => {
+                            driver.errored = true;
                             driver
                                 .diag
                                 .flush(&driver.translator, Some("malformed_response"));
@@ -1451,11 +1655,33 @@ const DEEP_PROBE_HIGH_EFFORT_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 const DEEP_PROBE_TOTAL_TIMEOUT_STANDARD: Duration = Duration::from_secs(150);
 const DEEP_PROBE_TOTAL_TIMEOUT_DEEP_EFFORT: Duration = Duration::from_secs(240);
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DeepProbeTimeouts {
+    pub(super) base_check: Duration,
+    pub(super) high_effort_check: Duration,
+    pub(super) count_tokens: Duration,
+    pub(super) total_standard: Duration,
+    pub(super) total_deep_effort: Duration,
+}
+
+impl Default for DeepProbeTimeouts {
+    fn default() -> Self {
+        Self {
+            base_check: DEEP_PROBE_BASE_CHECK_TIMEOUT,
+            high_effort_check: DEEP_PROBE_HIGH_EFFORT_CHECK_TIMEOUT,
+            count_tokens: COUNT_TOKENS_TIMEOUT,
+            total_standard: DEEP_PROBE_TOTAL_TIMEOUT_STANDARD,
+            total_deep_effort: DEEP_PROBE_TOTAL_TIMEOUT_DEEP_EFFORT,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeCheckStatus {
     Passed,
     Degraded,
     Failed,
+    Timeout,
     Skipped,
     Unverified,
 }
@@ -1466,9 +1692,46 @@ impl ProbeCheckStatus {
             Self::Passed => "passed",
             Self::Degraded => "degraded",
             Self::Failed => "failed",
+            Self::Timeout => "timeout",
             Self::Skipped => "skipped",
             Self::Unverified => "unverified",
         }
+    }
+}
+
+fn generate_probe_challenge(prefix: &str) -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    format!("{prefix}_{}", raw[..8].to_ascii_uppercase())
+}
+
+/// Strictly validates an upstream probe reply against a dynamic per-check challenge.
+///
+/// Only trims surrounding whitespace, at most one matching quote/backtick wrapper,
+/// and at most one trailing period; rejects negations, partial substrings, and
+/// unrelated extra text.
+fn matches_exact_probe_challenge(actual: &str, expected: &str) -> bool {
+    let mut s = actual.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if (s.starts_with('`') && s.ends_with('`') && s.len() >= 2)
+        || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if let Some(without_dot) = s.strip_suffix('.') {
+        s = without_dot.trim();
+    }
+    s.eq_ignore_ascii_case(expected)
+}
+
+fn model_verification_status_for_match(model_match: &str) -> &'static str {
+    match model_match {
+        "exact" => "reported_match",
+        "snapshot_or_alias" => "reported_snapshot_or_alias",
+        "unreported" => "unverified",
+        _ => "mismatch",
     }
 }
 
@@ -1769,7 +2032,16 @@ pub(super) async fn run_deep_compatibility_probe(
     profile: &ProviderProfile,
     state: &AppState,
 ) -> Value {
+    run_deep_compatibility_probe_with_timeouts(profile, state, DeepProbeTimeouts::default()).await
+}
+
+pub(super) async fn run_deep_compatibility_probe_with_timeouts(
+    profile: &ProviderProfile,
+    state: &AppState,
+    timeouts: DeepProbeTimeouts,
+) -> Value {
     let started = Instant::now();
+    let started_tokio = tokio::time::Instant::now();
     let key = match (profile.credential.as_deref(), profile.managed_key) {
         (Some(key), _) => Some(key),
         (None, true) => state.fallback_api_key.as_deref(),
@@ -1781,6 +2053,10 @@ pub(super) async fn run_deep_compatibility_probe(
             "mode": "deep",
             "file": profile.file_name,
             "model": profile.model,
+            "configured_model": profile.model,
+            "upstream_reported_model": Value::Null,
+            "model_match": "unreported",
+            "model_verification_status": "unverified",
             "transport": profile.transport_name(),
             "error": {
                 "stage": "auth",
@@ -1790,7 +2066,6 @@ pub(super) async fn run_deep_compatibility_probe(
     };
 
     let isolated_cache: Arc<RwLock<ResponsesContinuationCache>> = Default::default();
-    let isolated_diag: Arc<RwLock<OpenAiDiagnosticsStore>> = Default::default();
     let probe_session = format!("deep-probe-{}", Uuid::new_v4().simple());
     let caps = profile.openai_capabilities();
     let is_responses = profile.creation_path == "responses";
@@ -1809,17 +2084,17 @@ pub(super) async fn run_deep_compatibility_probe(
     let effort_profile = clone_probe_profile(profile, None);
 
     let total_timeout = if matches!(selected_effort.as_deref(), Some("xhigh" | "max")) {
-        DEEP_PROBE_TOTAL_TIMEOUT_DEEP_EFFORT
+        timeouts.total_deep_effort
     } else {
-        DEEP_PROBE_TOTAL_TIMEOUT_STANDARD
+        timeouts.total_standard
     };
-    let overall_deadline = started + total_timeout;
-    let remaining_budget = |per_check: Duration| -> Option<Duration> {
-        let now = Instant::now();
+    let overall_deadline = started_tokio + total_timeout;
+    let next_check_deadline = |per_check: Duration| -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
         if now >= overall_deadline {
             None
         } else {
-            Some(overall_deadline.saturating_duration_since(now).min(per_check))
+            Some((now + per_check).min(overall_deadline))
         }
     };
 
@@ -1827,8 +2102,12 @@ pub(super) async fn run_deep_compatibility_probe(
     let mut passed = 0usize;
     let mut degraded = 0usize;
     let mut failed = 0usize;
+    let mut timeout_count = 0usize;
     let mut skipped = 0usize;
     let mut unverified = 0usize;
+
+    let mut reported_models: Vec<Option<String>> = Vec::new();
+    let mut observed_model_matches: Vec<&'static str> = Vec::new();
 
     let mut record_check =
         |name: &str, status: ProbeCheckStatus, detail: Value, elapsed_ms: u128| {
@@ -1836,6 +2115,7 @@ pub(super) async fn run_deep_compatibility_probe(
                 ProbeCheckStatus::Passed => passed += 1,
                 ProbeCheckStatus::Degraded => degraded += 1,
                 ProbeCheckStatus::Failed => failed += 1,
+                ProbeCheckStatus::Timeout => timeout_count += 1,
                 ProbeCheckStatus::Skipped => skipped += 1,
                 ProbeCheckStatus::Unverified => unverified += 1,
             }
@@ -1847,72 +2127,110 @@ pub(super) async fn run_deep_compatibility_probe(
             }));
         };
 
-    // 1. Non-streaming Claude Messages JSON translation
+    // 1. Non-streaming Claude Messages JSON translation (strict dynamic challenge)
     let c1_start = Instant::now();
+    let c1_challenge = generate_probe_challenge("READY");
     let json_req = json!({
         "model": "claude-probe",
         "max_tokens": 256,
-        "messages": [{"role": "user", "content": "Reply with the single word READY."}]
+        "messages": [{
+            "role": "user",
+            "content": format!("Reply with ONLY the exact token {c1_challenge} and nothing else.")
+        }]
     });
-    if let Some(timeout) = remaining_budget(DEEP_PROBE_BASE_CHECK_TIMEOUT) {
-        let r1 = handle_create_message_with_timeout(
-            &base_profile,
-            key,
-            &json_req,
-            None,
-            None,
-            isolated_cache.clone(),
-            isolated_diag.clone(),
-            timeout,
-        )
-        .await;
-        let r1_status = r1.status();
-        let r1_bytes = axum::body::to_bytes(r1.into_body(), 1024 * 1024)
-            .await
-            .unwrap_or_default();
+    if let Some(deadline) = next_check_deadline(timeouts.base_check) {
+        let c1_diag: Arc<RwLock<OpenAiDiagnosticsStore>> = Default::default();
+        let per_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let call_fut = async {
+            let r1 = handle_create_message_with_deadline(
+                &base_profile,
+                key,
+                &json_req,
+                None,
+                None,
+                isolated_cache.clone(),
+                c1_diag.clone(),
+                per_budget,
+                Some(deadline),
+            )
+            .await;
+            let status = r1.status();
+            let bytes = axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            (status, bytes)
+        };
+        let (r1_status, r1_bytes, outer_timed_out) =
+            match tokio::time::timeout_at(deadline, call_fut).await {
+                Ok((st, b)) => (st, b, false),
+                Err(_) => (StatusCode::GATEWAY_TIMEOUT, axum::body::Bytes::new(), true),
+            };
         let r1_val = serde_json::from_slice::<Value>(&r1_bytes).ok();
-        let r1_diag = latest_isolated_diag_record(&isolated_diag);
+        let r1_diag = latest_isolated_diag_record(&c1_diag);
         let r1_text = extract_anthropic_text(r1_val.as_ref());
         let r1_trimmed = r1_text.trim();
-        let r1_expected = r1_trimmed.to_ascii_uppercase().contains("READY");
+        let r1_expected = matches_exact_probe_challenge(r1_trimmed, &c1_challenge);
         let r1_stop = r1_val
             .as_ref()
             .and_then(|v| v["stop_reason"].as_str())
             .map(str::to_owned);
-        let r1_model = r1_val
+        let r1_client_model = r1_val
             .as_ref()
             .and_then(|v| v["model"].as_str())
             .map(str::to_owned);
-        let r1_match = classify_model_match(&profile.model, r1_model.as_deref());
+        // STRICTLY use raw upstream-reported model from this check's isolated diagnostic record.
+        let r1_upstream_model = r1_diag.as_ref().and_then(|d| d.response_model.clone());
+        let r1_match = classify_model_match(&profile.model, r1_upstream_model.as_deref());
+        let r1_verif = model_verification_status_for_match(r1_match);
+        let r1_timed_out = outer_timed_out
+            || r1_status == StatusCode::GATEWAY_TIMEOUT
+            || r1_diag
+                .as_ref()
+                .is_some_and(|d| d.error_category == Some("timeout"));
         let r1_failure =
             classify_probe_failure_reason(r1_status, r1_val.as_ref(), r1_diag.as_ref());
-        let r1_ok = r1_status == StatusCode::OK
+        let r1_functional_ok = !r1_timed_out
+            && r1_status == StatusCode::OK
             && r1_val.as_ref().is_some_and(|v| v["type"] == "message")
             && r1_stop.as_deref() == Some("end_turn")
-            && !r1_trimmed.is_empty()
-            && r1_expected
-            && r1_match != "unexpected_substitution";
+            && r1_expected;
+        if !r1_timed_out && r1_status == StatusCode::OK {
+            reported_models.push(r1_upstream_model.clone());
+            observed_model_matches.push(r1_match);
+        }
+        let c1_status = if r1_timed_out {
+            ProbeCheckStatus::Timeout
+        } else if r1_match == "unexpected_substitution" || !r1_functional_ok {
+            ProbeCheckStatus::Failed
+        } else if r1_match == "unreported" {
+            ProbeCheckStatus::Unverified
+        } else {
+            ProbeCheckStatus::Passed
+        };
         record_check(
             "messages_json",
-            if r1_ok {
-                ProbeCheckStatus::Passed
-            } else {
-                ProbeCheckStatus::Failed
-            },
+            c1_status,
             json!({
                 "probe_effort": base_effort_label,
                 "http_status": r1_status.as_u16(),
-                "response_model": r1_model,
+                "configured_model": profile.model,
+                "upstream_reported_model": r1_upstream_model,
+                "response_model": r1_upstream_model,
+                "client_visible_model": r1_client_model,
                 "model_match": r1_match,
+                "model_verification_status": r1_verif,
+                "functional_ok": r1_functional_ok,
                 "has_text": !r1_trimmed.is_empty(),
                 "matched_expected_output": r1_expected,
                 "stop_reason": r1_stop,
-                "failure_reason": if r1_ok {
-                    None
-                } else if r1_match == "unexpected_substitution" {
-                    Some("model_mismatch")
-                } else {
-                    r1_failure.or(Some("unexpected_content_or_stop_reason"))
+                "reason": (c1_status == ProbeCheckStatus::Unverified).then_some(
+                    "Protocol check succeeded functionally, but upstream did not report a model identifier"
+                ),
+                "failure_reason": match c1_status {
+                    ProbeCheckStatus::Passed | ProbeCheckStatus::Unverified => None,
+                    ProbeCheckStatus::Timeout => Some("timeout"),
+                    _ if r1_match == "unexpected_substitution" => Some("model_mismatch"),
+                    _ => r1_failure.or(Some("unexpected_content_or_stop_reason")),
                 }
             }),
             c1_start.elapsed().as_millis(),
@@ -1920,71 +2238,107 @@ pub(super) async fn run_deep_compatibility_probe(
     } else {
         record_check(
             "messages_json",
-            ProbeCheckStatus::Failed,
-            json!({"failure_reason": "probe_total_timeout"}),
+            ProbeCheckStatus::Skipped,
+            json!({
+                "skipped_due_to_timeout": true,
+                "reason": "Not executed because overall deep probe deadline was reached"
+            }),
             0,
         );
     }
 
-    // 2. Streaming Claude Messages SSE (strict event parsing & ordering)
+    // 2. Streaming Claude Messages SSE (strict event parsing, ordering & dynamic challenge)
     let c2_start = Instant::now();
+    let c2_challenge = generate_probe_challenge("STREAM_OK");
     let sse_req = json!({
         "model": "claude-probe",
         "max_tokens": 256,
         "stream": true,
-        "messages": [{"role": "user", "content": "Reply with the single word STREAM_OK."}]
+        "messages": [{
+            "role": "user",
+            "content": format!("Reply with ONLY the exact token {c2_challenge} and nothing else.")
+        }]
     });
-    if let Some(timeout) = remaining_budget(DEEP_PROBE_BASE_CHECK_TIMEOUT) {
-        let r2 = handle_create_message_with_timeout(
-            &base_profile,
-            key,
-            &sse_req,
-            None,
-            None,
-            isolated_cache.clone(),
-            isolated_diag.clone(),
-            timeout,
-        )
-        .await;
-        let r2_status = r2.status();
-        let r2_bytes = match tokio::time::timeout(
-            timeout,
-            axum::body::to_bytes(r2.into_body(), 1024 * 1024),
-        )
-        .await
-        {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) | Err(_) => axum::body::Bytes::new(),
+    if let Some(deadline) = next_check_deadline(timeouts.base_check) {
+        let c2_diag: Arc<RwLock<OpenAiDiagnosticsStore>> = Default::default();
+        let per_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let call_fut = async {
+            let r2 = handle_create_message_with_deadline(
+                &base_profile,
+                key,
+                &sse_req,
+                None,
+                None,
+                isolated_cache.clone(),
+                c2_diag.clone(),
+                per_budget,
+                Some(deadline),
+            )
+            .await;
+            let status = r2.status();
+            let bytes = axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            (status, bytes)
         };
+        let (r2_status, r2_bytes, outer_timed_out) =
+            match tokio::time::timeout_at(deadline, call_fut).await {
+                Ok((st, b)) => (st, b, false),
+                Err(_) => (StatusCode::GATEWAY_TIMEOUT, axum::body::Bytes::new(), true),
+            };
         let parsed = parse_and_validate_anthropic_sse_probe(&r2_bytes);
-        let r2_diag = latest_isolated_diag_record(&isolated_diag);
-        let r2_model = r2_diag
-            .as_ref()
-            .and_then(|d| d.response_model.clone())
-            .or_else(|| parsed.response_model.clone());
-        let r2_match = classify_model_match(&profile.model, r2_model.as_deref());
-        let r2_expected = parsed.text.trim().to_ascii_uppercase().contains("STREAM_OK");
+        let r2_diag = latest_isolated_diag_record(&c2_diag);
+        // STRICTLY use raw upstream-reported model from this check's diagnostic record;
+        // NEVER fall back to bridge-synthesized message_start.message.model.
+        let r2_upstream_model = r2_diag.as_ref().and_then(|d| d.response_model.clone());
+        let r2_client_model = parsed.response_model.clone();
+        let r2_match = classify_model_match(&profile.model, r2_upstream_model.as_deref());
+        let r2_verif = model_verification_status_for_match(r2_match);
+        let r2_expected = matches_exact_probe_challenge(&parsed.text, &c2_challenge);
+        let r2_timed_out = outer_timed_out
+            || r2_status == StatusCode::GATEWAY_TIMEOUT
+            || r2_diag
+                .as_ref()
+                .is_some_and(|d| d.error_category == Some("timeout"))
+            || parsed.error_detail.as_deref().is_some_and(|msg| {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("timeout") || lower.contains("deadline")
+            });
         let budget_exhausted = r2_diag
             .as_ref()
             .is_some_and(|d| d.diagnostic_flags.contains(&"reasoning_exhausted_budget"))
             || parsed.stop_reason.as_deref() == Some("max_tokens");
-        let r2_ok = r2_status == StatusCode::OK
+        let r2_functional_ok = !r2_timed_out
+            && r2_status == StatusCode::OK
             && parsed.ok
             && parsed.stop_reason.as_deref() == Some("end_turn")
-            && r2_expected
-            && r2_match != "unexpected_substitution";
+            && r2_expected;
+        if !r2_timed_out && r2_status == StatusCode::OK && parsed.ok {
+            reported_models.push(r2_upstream_model.clone());
+            observed_model_matches.push(r2_match);
+        }
+        let c2_status = if r2_timed_out {
+            ProbeCheckStatus::Timeout
+        } else if r2_match == "unexpected_substitution" || !r2_functional_ok {
+            ProbeCheckStatus::Failed
+        } else if r2_match == "unreported" {
+            ProbeCheckStatus::Unverified
+        } else {
+            ProbeCheckStatus::Passed
+        };
         record_check(
             "messages_sse",
-            if r2_ok {
-                ProbeCheckStatus::Passed
-            } else {
-                ProbeCheckStatus::Failed
-            },
+            c2_status,
             json!({
                 "probe_effort": base_effort_label,
                 "http_status": r2_status.as_u16(),
-                "response_model": r2_model,
+                "configured_model": profile.model,
+                "upstream_reported_model": r2_upstream_model,
+                "response_model": r2_upstream_model,
+                "client_visible_model": r2_client_model,
                 "model_match": r2_match,
+                "model_verification_status": r2_verif,
+                "functional_ok": r2_functional_ok,
                 "event_count": parsed.event_count,
                 "message_start": parsed.saw_message_start,
                 "content_block_start": parsed.saw_content_block_start,
@@ -1998,16 +2352,18 @@ pub(super) async fn run_deep_compatibility_probe(
                 "stop_reason": parsed.stop_reason,
                 "matched_expected_output": r2_expected,
                 "parse_error": parsed.error_detail,
-                "failure_reason": if r2_ok {
-                    None
-                } else if r2_match == "unexpected_substitution" {
-                    Some("model_mismatch")
-                } else if budget_exhausted {
-                    Some("reasoning_exhausted_budget")
-                } else if !parsed.order_valid || !parsed.saw_message_stop {
-                    Some("incomplete_or_invalid_sse_sequence")
-                } else {
-                    Some("unexpected_sse_content")
+                "reason": (c2_status == ProbeCheckStatus::Unverified).then_some(
+                    "SSE protocol check succeeded functionally, but upstream did not report a model identifier"
+                ),
+                "failure_reason": match c2_status {
+                    ProbeCheckStatus::Passed | ProbeCheckStatus::Unverified => None,
+                    ProbeCheckStatus::Timeout => Some("timeout"),
+                    _ if r2_match == "unexpected_substitution" => Some("model_mismatch"),
+                    _ if budget_exhausted => Some("reasoning_exhausted_budget"),
+                    _ if !parsed.order_valid || !parsed.saw_message_stop => {
+                        Some("incomplete_or_invalid_sse_sequence")
+                    }
+                    _ => Some("unexpected_sse_content"),
                 }
             }),
             c2_start.elapsed().as_millis(),
@@ -2015,40 +2371,65 @@ pub(super) async fn run_deep_compatibility_probe(
     } else {
         record_check(
             "messages_sse",
-            ProbeCheckStatus::Failed,
-            json!({"failure_reason": "probe_total_timeout"}),
+            ProbeCheckStatus::Skipped,
+            json!({
+                "skipped_due_to_timeout": true,
+                "reason": "Not executed because overall deep probe deadline was reached"
+            }),
             0,
         );
     }
 
     // 3. Token counting (strictly distinguish openai-native vs estimated-fallback vs Chat skipped)
     let c3_start = Instant::now();
-    if let Some(timeout) = remaining_budget(COUNT_TOKENS_TIMEOUT) {
-        let (r3, fallback_reason) = handle_count_tokens_detailed(
-            &base_profile,
-            key,
-            &json_req,
-            None,
-            None,
-            isolated_cache.clone(),
-            isolated_diag.clone(),
-            timeout,
-        )
-        .await;
-        let r3_status = r3.status();
-        let r3_source = r3
-            .headers()
-            .get("x-claude-bridge-token-count")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let r3_bytes = axum::body::to_bytes(r3.into_body(), 256 * 1024)
-            .await
-            .unwrap_or_default();
+    if let Some(deadline) = next_check_deadline(timeouts.count_tokens) {
+        let c3_diag: Arc<RwLock<OpenAiDiagnosticsStore>> = Default::default();
+        let per_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let call_fut = async {
+            let (r3, fallback_reason) = handle_count_tokens_with_deadline(
+                &base_profile,
+                key,
+                &json_req,
+                None,
+                None,
+                isolated_cache.clone(),
+                c3_diag.clone(),
+                per_budget,
+                Some(deadline),
+            )
+            .await;
+            let status = r3.status();
+            let source = r3
+                .headers()
+                .get("x-claude-bridge-token-count")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let bytes = axum::body::to_bytes(r3.into_body(), 256 * 1024)
+                .await
+                .unwrap_or_default();
+            (status, source, bytes, fallback_reason)
+        };
+        let (r3_status, r3_source, r3_bytes, fallback_reason, outer_timed_out) =
+            match tokio::time::timeout_at(deadline, call_fut).await {
+                Ok((st, src, b, fb)) => (st, src, b, fb, false),
+                Err(_) => (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    None,
+                    axum::body::Bytes::new(),
+                    Some("timeout".to_string()),
+                    true,
+                ),
+            };
         let r3_tokens = serde_json::from_slice::<Value>(&r3_bytes)
             .ok()
             .and_then(|v| v["input_tokens"].as_u64());
         let has_tokens = r3_status == StatusCode::OK && r3_tokens.is_some_and(|n| n > 0);
-        let c3_status = if !is_responses {
+        let overall_expired = tokio::time::Instant::now() >= overall_deadline;
+        let c3_status = if outer_timed_out
+            || (overall_expired && fallback_reason.as_deref() == Some("timeout"))
+        {
+            ProbeCheckStatus::Timeout
+        } else if !is_responses {
             if has_tokens && r3_source.as_deref() == Some("estimated-fallback") {
                 ProbeCheckStatus::Skipped
             } else {
@@ -2070,15 +2451,19 @@ pub(super) async fn run_deep_compatibility_probe(
                 "native_supported": is_responses && r3_source.as_deref() == Some("openai-native"),
                 "fallback_available": has_tokens,
                 "fallback_reason": fallback_reason,
-                "input_tokens": r3_tokens
+                "input_tokens": r3_tokens,
+                "failure_reason": (c3_status == ProbeCheckStatus::Timeout).then_some("timeout")
             }),
             c3_start.elapsed().as_millis(),
         );
     } else {
         record_check(
             "token_count",
-            ProbeCheckStatus::Failed,
-            json!({"failure_reason": "probe_total_timeout"}),
+            ProbeCheckStatus::Skipped,
+            json!({
+                "skipped_due_to_timeout": true,
+                "reason": "Not executed because overall deep probe deadline was reached"
+            }),
             0,
         );
     }
@@ -2092,7 +2477,9 @@ pub(super) async fn run_deep_compatibility_probe(
             json!({"reason": "Model capabilities mark Structured Outputs unsupported"}),
             0,
         );
-    } else if let Some(timeout) = remaining_budget(DEEP_PROBE_BASE_CHECK_TIMEOUT) {
+    } else if let Some(deadline) = next_check_deadline(timeouts.base_check) {
+        let c4_diag: Arc<RwLock<OpenAiDiagnosticsStore>> = Default::default();
+        let per_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
         let so_req = json!({
             "model": "claude-probe",
             "max_tokens": 256,
@@ -2113,28 +2500,39 @@ pub(super) async fn run_deep_compatibility_probe(
             },
             "messages": [{"role": "user", "content": "Return JSON with ok set to true."}]
         });
-        let r4 = handle_create_message_with_timeout(
-            &base_profile,
-            key,
-            &so_req,
-            None,
-            None,
-            isolated_cache.clone(),
-            isolated_diag.clone(),
-            timeout,
-        )
-        .await;
-        let r4_status = r4.status();
-        let r4_bytes = axum::body::to_bytes(r4.into_body(), 1024 * 1024)
-            .await
-            .unwrap_or_default();
+        let call_fut = async {
+            let r4 = handle_create_message_with_deadline(
+                &base_profile,
+                key,
+                &so_req,
+                None,
+                None,
+                isolated_cache.clone(),
+                c4_diag.clone(),
+                per_budget,
+                Some(deadline),
+            )
+            .await;
+            let status = r4.status();
+            let bytes = axum::body::to_bytes(r4.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            (status, bytes)
+        };
+        let (r4_status, r4_bytes, outer_timed_out) =
+            match tokio::time::timeout_at(deadline, call_fut).await {
+                Ok((st, b)) => (st, b, false),
+                Err(_) => (StatusCode::GATEWAY_TIMEOUT, axum::body::Bytes::new(), true),
+            };
         let r4_val = serde_json::from_slice::<Value>(&r4_bytes).ok();
-        let r4_diag = latest_isolated_diag_record(&isolated_diag);
-        let r4_model = r4_val
+        let r4_diag = latest_isolated_diag_record(&c4_diag);
+        let r4_upstream_model = r4_diag.as_ref().and_then(|d| d.response_model.clone());
+        let r4_client_model = r4_val
             .as_ref()
             .and_then(|v| v["model"].as_str())
             .map(str::to_owned);
-        let r4_match = classify_model_match(&profile.model, r4_model.as_deref());
+        let r4_match = classify_model_match(&profile.model, r4_upstream_model.as_deref());
+        let r4_verif = model_verification_status_for_match(r4_match);
         let r4_stop = r4_val
             .as_ref()
             .and_then(|v| v["stop_reason"].as_str())
@@ -2145,32 +2543,51 @@ pub(super) async fn run_deep_compatibility_probe(
             .as_ref()
             .and_then(Value::as_object)
             .is_some_and(|obj| obj.len() == 1 && obj.get("ok") == Some(&Value::Bool(true)));
+        let r4_timed_out = outer_timed_out
+            || r4_status == StatusCode::GATEWAY_TIMEOUT
+            || r4_diag
+                .as_ref()
+                .is_some_and(|d| d.error_category == Some("timeout"));
         let r4_failure =
             classify_probe_failure_reason(r4_status, r4_val.as_ref(), r4_diag.as_ref());
-        let r4_ok = r4_status == StatusCode::OK
-            && r4_stop.as_deref() == Some("end_turn")
-            && valid_schema
-            && r4_match != "unexpected_substitution";
+        let r4_functional_ok =
+            !r4_timed_out && r4_status == StatusCode::OK && r4_stop.as_deref() == Some("end_turn") && valid_schema;
+        if !r4_timed_out && r4_status == StatusCode::OK {
+            reported_models.push(r4_upstream_model.clone());
+            observed_model_matches.push(r4_match);
+        }
+        let c4_status = if r4_timed_out {
+            ProbeCheckStatus::Timeout
+        } else if r4_match == "unexpected_substitution" || !r4_functional_ok {
+            ProbeCheckStatus::Failed
+        } else if r4_match == "unreported" {
+            ProbeCheckStatus::Unverified
+        } else {
+            ProbeCheckStatus::Passed
+        };
         record_check(
             "structured_outputs",
-            if r4_ok {
-                ProbeCheckStatus::Passed
-            } else {
-                ProbeCheckStatus::Failed
-            },
+            c4_status,
             json!({
                 "probe_effort": base_effort_label,
                 "http_status": r4_status.as_u16(),
-                "response_model": r4_model,
+                "configured_model": profile.model,
+                "upstream_reported_model": r4_upstream_model,
+                "response_model": r4_upstream_model,
+                "client_visible_model": r4_client_model,
                 "model_match": r4_match,
+                "model_verification_status": r4_verif,
+                "functional_ok": r4_functional_ok,
                 "stop_reason": r4_stop,
                 "valid_schema_output": valid_schema,
-                "failure_reason": if r4_ok {
-                    None
-                } else if r4_match == "unexpected_substitution" {
-                    Some("model_mismatch")
-                } else {
-                    r4_failure.or(Some("schema_output_mismatch"))
+                "reason": (c4_status == ProbeCheckStatus::Unverified).then_some(
+                    "Structured Outputs succeeded functionally, but upstream did not report a model identifier"
+                ),
+                "failure_reason": match c4_status {
+                    ProbeCheckStatus::Passed | ProbeCheckStatus::Unverified => None,
+                    ProbeCheckStatus::Timeout => Some("timeout"),
+                    _ if r4_match == "unexpected_substitution" => Some("model_mismatch"),
+                    _ => r4_failure.or(Some("schema_output_mismatch")),
                 }
             }),
             c4_start.elapsed().as_millis(),
@@ -2178,14 +2595,20 @@ pub(super) async fn run_deep_compatibility_probe(
     } else {
         record_check(
             "structured_outputs",
-            ProbeCheckStatus::Failed,
-            json!({"failure_reason": "probe_total_timeout"}),
+            ProbeCheckStatus::Skipped,
+            json!({
+                "skipped_due_to_timeout": true,
+                "reason": "Not executed because overall deep probe deadline was reached"
+            }),
             0,
         );
     }
 
-    // 5. Tool call (echo_probe) + 6. Tool result continuation + 7. Encrypted reasoning replay
+    // 5. Tool call (echo_probe with dynamic challenge) + 6. Tool continuation + 7. Encrypted reasoning replay
     let c5_start = Instant::now();
+    let c5_arg_challenge = generate_probe_challenge("PING");
+    let t1_prompt =
+        format!("Call echo_probe with value set to the exact string {c5_arg_challenge}.");
     let probe_tools = json!([{
         "name": "echo_probe",
         "description": "Synthetic non-destructive probe tool that echoes a value.",
@@ -2201,36 +2624,50 @@ pub(super) async fn run_deep_compatibility_probe(
         "max_tokens": 512,
         "tools": probe_tools,
         "tool_choice": {"type": "tool", "name": "echo_probe"},
-        "messages": [{"role": "user", "content": "Call echo_probe with value 'ping'."}]
+        "messages": [{"role": "user", "content": t1_prompt}]
     });
 
     let mut turn1_tool_call: Option<(Value, String)> = None;
     let mut turn1_returned_reasoning = 0usize;
+    let mut turn1_skipped_for_timeout = false;
 
-    if let Some(timeout) = remaining_budget(DEEP_PROBE_BASE_CHECK_TIMEOUT) {
-        let t1_res = handle_create_message_with_timeout(
-            &base_profile,
-            key,
-            &t1_req,
-            None,
-            Some(&probe_session),
-            isolated_cache.clone(),
-            isolated_diag.clone(),
-            timeout,
-        )
-        .await;
-        let t1_status = t1_res.status();
-        let t1_bytes = axum::body::to_bytes(t1_res.into_body(), 1024 * 1024)
-            .await
-            .unwrap_or_default();
+    if let Some(deadline) = next_check_deadline(timeouts.base_check) {
+        let c5_diag: Arc<RwLock<OpenAiDiagnosticsStore>> = Default::default();
+        let per_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let call_fut = async {
+            let t1_res = handle_create_message_with_deadline(
+                &base_profile,
+                key,
+                &t1_req,
+                None,
+                Some(&probe_session),
+                isolated_cache.clone(),
+                c5_diag.clone(),
+                per_budget,
+                Some(deadline),
+            )
+            .await;
+            let status = t1_res.status();
+            let bytes = axum::body::to_bytes(t1_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            (status, bytes)
+        };
+        let (t1_status, t1_bytes, outer_timed_out) =
+            match tokio::time::timeout_at(deadline, call_fut).await {
+                Ok((st, b)) => (st, b, false),
+                Err(_) => (StatusCode::GATEWAY_TIMEOUT, axum::body::Bytes::new(), true),
+            };
         let t1_val = serde_json::from_slice::<Value>(&t1_bytes).ok();
-        let t1_diag = latest_isolated_diag_record(&isolated_diag);
+        let t1_diag = latest_isolated_diag_record(&c5_diag);
         turn1_returned_reasoning = t1_diag.as_ref().map_or(0, |d| d.returned_reasoning_items);
-        let t1_model = t1_val
+        let t1_upstream_model = t1_diag.as_ref().and_then(|d| d.response_model.clone());
+        let t1_client_model = t1_val
             .as_ref()
             .and_then(|v| v["model"].as_str())
             .map(str::to_owned);
-        let t1_match = classify_model_match(&profile.model, t1_model.as_deref());
+        let t1_match = classify_model_match(&profile.model, t1_upstream_model.as_deref());
+        let t1_verif = model_verification_status_for_match(t1_match);
         let t1_stop = t1_val
             .as_ref()
             .and_then(|v| v["stop_reason"].as_str())
@@ -2253,148 +2690,219 @@ pub(super) async fn run_deep_compatibility_probe(
             .as_ref()
             .and_then(|c| c["input"].as_object())
             .is_some_and(|obj| {
-                obj.len() == 1 && obj.get("value").and_then(Value::as_str) == Some("ping")
+                obj.len() == 1
+                    && obj
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case(&c5_arg_challenge))
             });
+        let t1_timed_out = outer_timed_out
+            || t1_status == StatusCode::GATEWAY_TIMEOUT
+            || t1_diag
+                .as_ref()
+                .is_some_and(|d| d.error_category == Some("timeout"));
         let t1_failure =
             classify_probe_failure_reason(t1_status, t1_val.as_ref(), t1_diag.as_ref());
-        let t1_ok = t1_status == StatusCode::OK
+        let t1_functional_ok = !t1_timed_out
+            && t1_status == StatusCode::OK
             && t1_stop.as_deref() == Some("tool_use")
             && tool_name_ok
             && tool_id.is_some()
-            && tool_args_ok
-            && t1_match != "unexpected_substitution";
+            && tool_args_ok;
+        if !t1_timed_out && t1_status == StatusCode::OK {
+            reported_models.push(t1_upstream_model.clone());
+            observed_model_matches.push(t1_match);
+        }
+        let c5_status = if t1_timed_out {
+            ProbeCheckStatus::Timeout
+        } else if t1_match == "unexpected_substitution" || !t1_functional_ok {
+            ProbeCheckStatus::Failed
+        } else if t1_match == "unreported" {
+            ProbeCheckStatus::Unverified
+        } else {
+            ProbeCheckStatus::Passed
+        };
 
-        if t1_ok {
+        if t1_functional_ok && t1_match != "unexpected_substitution" {
             if let (Some(msg), Some(cid)) = (t1_val.clone(), tool_id.clone()) {
                 turn1_tool_call = Some((msg, cid));
             }
         }
         record_check(
             "tool_call",
-            if t1_ok {
-                ProbeCheckStatus::Passed
-            } else {
-                ProbeCheckStatus::Failed
-            },
+            c5_status,
             json!({
                 "probe_effort": base_effort_label,
                 "http_status": t1_status.as_u16(),
-                "response_model": t1_model,
+                "configured_model": profile.model,
+                "upstream_reported_model": t1_upstream_model,
+                "response_model": t1_upstream_model,
+                "client_visible_model": t1_client_model,
                 "model_match": t1_match,
+                "model_verification_status": t1_verif,
+                "functional_ok": t1_functional_ok,
                 "stop_reason": t1_stop,
                 "tool_name_matched": tool_name_ok,
                 "tool_args_matched": tool_args_ok,
                 "returned_reasoning_items": turn1_returned_reasoning,
-                "failure_reason": if t1_ok {
-                    None
-                } else if t1_match == "unexpected_substitution" {
-                    Some("model_mismatch")
-                } else {
-                    t1_failure.or(Some("tool_call_mismatch"))
+                "reason": (c5_status == ProbeCheckStatus::Unverified).then_some(
+                    "Tool call succeeded functionally, but upstream did not report a model identifier"
+                ),
+                "failure_reason": match c5_status {
+                    ProbeCheckStatus::Passed | ProbeCheckStatus::Unverified => None,
+                    ProbeCheckStatus::Timeout => Some("timeout"),
+                    _ if t1_match == "unexpected_substitution" => Some("model_mismatch"),
+                    _ => t1_failure.or(Some("tool_call_mismatch")),
                 }
             }),
             c5_start.elapsed().as_millis(),
         );
     } else {
+        turn1_skipped_for_timeout = true;
         record_check(
             "tool_call",
-            ProbeCheckStatus::Failed,
-            json!({"failure_reason": "probe_total_timeout"}),
+            ProbeCheckStatus::Skipped,
+            json!({
+                "skipped_due_to_timeout": true,
+                "reason": "Not executed because overall deep probe deadline was reached"
+            }),
             0,
         );
     }
 
-    // 6. Tool result second-turn continuation + 7. Encrypted reasoning replay
+    // 6. Tool result second-turn continuation (independent challenge ONLY inside tool_result!)
+    // + 7. Encrypted reasoning replay
     let c6_start = Instant::now();
     if let Some((t1_msg, call_id)) = turn1_tool_call {
-        if let Some(timeout) = remaining_budget(DEEP_PROBE_BASE_CHECK_TIMEOUT) {
+        if let Some(deadline) = next_check_deadline(timeouts.base_check) {
+            let c6_diag: Arc<RwLock<OpenAiDiagnosticsStore>> = Default::default();
+            let per_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let c6_result_challenge = generate_probe_challenge("TOOL_OK");
+            // IMPORTANT: Do NOT include `c6_result_challenge` in the plain user text block;
+            // only place it inside `tool_result.content` so the upstream MUST consume tool_result.
             let t2_req = json!({
                 "model": "claude-probe",
                 "max_tokens": 256,
                 "tools": probe_tools,
                 "messages": [
-                    {"role": "user", "content": "Call echo_probe with value 'ping'."},
+                    {"role": "user", "content": t1_prompt},
                     {"role": "assistant", "content": t1_msg["content"]},
                     {"role": "user", "content": [
-                        {"type": "tool_result", "tool_use_id": call_id, "content": "pong"},
-                        {"type": "text", "text": "Confirm you received the tool result 'pong'."}
+                        {"type": "tool_result", "tool_use_id": call_id, "content": c6_result_challenge},
+                        {"type": "text", "text": "Reply with ONLY the exact string returned in the tool result above and nothing else."}
                     ]}
                 ]
             });
-            let t2_res = handle_create_message_with_timeout(
-                &base_profile,
-                key,
-                &t2_req,
-                None,
-                Some(&probe_session),
-                isolated_cache.clone(),
-                isolated_diag.clone(),
-                timeout,
-            )
-            .await;
-            let t2_status = t2_res.status();
-            let replay_hdr = t2_res
-                .headers()
-                .get("x-claude-bridge-reasoning")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let replayed_count = t2_res
-                .headers()
-                .get("x-claude-bridge-replayed-reasoning-items")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let t2_bytes = axum::body::to_bytes(t2_res.into_body(), 1024 * 1024)
-                .await
-                .unwrap_or_default();
+            let call_fut = async {
+                let t2_res = handle_create_message_with_deadline(
+                    &base_profile,
+                    key,
+                    &t2_req,
+                    None,
+                    Some(&probe_session),
+                    isolated_cache.clone(),
+                    c6_diag.clone(),
+                    per_budget,
+                    Some(deadline),
+                )
+                .await;
+                let status = t2_res.status();
+                let replay_hdr = t2_res
+                    .headers()
+                    .get("x-claude-bridge-reasoning")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let replayed_count = t2_res
+                    .headers()
+                    .get("x-claude-bridge-replayed-reasoning-items")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let bytes = axum::body::to_bytes(t2_res.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                (status, replay_hdr, replayed_count, bytes)
+            };
+            let (t2_status, replay_hdr, replayed_count, t2_bytes, outer_timed_out) =
+                match tokio::time::timeout_at(deadline, call_fut).await {
+                    Ok((st, rh, rc, b)) => (st, rh, rc, b, false),
+                    Err(_) => (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        None,
+                        0,
+                        axum::body::Bytes::new(),
+                        true,
+                    ),
+                };
             let t2_val = serde_json::from_slice::<Value>(&t2_bytes).ok();
-            let t2_diag = latest_isolated_diag_record(&isolated_diag);
-            let t2_model = t2_val
+            let t2_diag = latest_isolated_diag_record(&c6_diag);
+            let t2_upstream_model = t2_diag.as_ref().and_then(|d| d.response_model.clone());
+            let t2_client_model = t2_val
                 .as_ref()
                 .and_then(|v| v["model"].as_str())
                 .map(str::to_owned);
-            let t2_match = classify_model_match(&profile.model, t2_model.as_deref());
+            let t2_match = classify_model_match(&profile.model, t2_upstream_model.as_deref());
+            let t2_verif = model_verification_status_for_match(t2_match);
             let t2_stop = t2_val
                 .as_ref()
                 .and_then(|v| v["stop_reason"].as_str())
                 .map(str::to_owned);
             let t2_text = extract_anthropic_text(t2_val.as_ref());
             let t2_trimmed = t2_text.trim();
-            let t2_ack_pong = t2_trimmed.to_ascii_lowercase().contains("pong");
+            let t2_ack_challenge = matches_exact_probe_challenge(t2_trimmed, &c6_result_challenge);
+            let t2_timed_out = outer_timed_out
+                || t2_status == StatusCode::GATEWAY_TIMEOUT
+                || t2_diag
+                    .as_ref()
+                    .is_some_and(|d| d.error_category == Some("timeout"));
             let t2_failure =
                 classify_probe_failure_reason(t2_status, t2_val.as_ref(), t2_diag.as_ref());
             let continuation_replayed = !is_responses || replay_hdr.as_deref() == Some("replayed");
-            let t2_ok = t2_status == StatusCode::OK
+            let t2_functional_ok = !t2_timed_out
+                && t2_status == StatusCode::OK
                 && t2_stop.as_deref() == Some("end_turn")
-                && !t2_trimmed.is_empty()
-                && t2_ack_pong
-                && continuation_replayed
-                && t2_match != "unexpected_substitution";
+                && t2_ack_challenge
+                && continuation_replayed;
+            if !t2_timed_out && t2_status == StatusCode::OK {
+                reported_models.push(t2_upstream_model.clone());
+                observed_model_matches.push(t2_match);
+            }
+            let c6_status = if t2_timed_out {
+                ProbeCheckStatus::Timeout
+            } else if t2_match == "unexpected_substitution" || !t2_functional_ok {
+                ProbeCheckStatus::Failed
+            } else if t2_match == "unreported" {
+                ProbeCheckStatus::Unverified
+            } else {
+                ProbeCheckStatus::Passed
+            };
             record_check(
                 "tool_continuation",
-                if t2_ok {
-                    ProbeCheckStatus::Passed
-                } else {
-                    ProbeCheckStatus::Failed
-                },
+                c6_status,
                 json!({
                     "probe_effort": base_effort_label,
                     "http_status": t2_status.as_u16(),
-                    "response_model": t2_model,
+                    "configured_model": profile.model,
+                    "upstream_reported_model": t2_upstream_model,
+                    "response_model": t2_upstream_model,
+                    "client_visible_model": t2_client_model,
                     "model_match": t2_match,
+                    "model_verification_status": t2_verif,
+                    "functional_ok": t2_functional_ok,
                     "stop_reason": t2_stop,
                     "has_text": !t2_trimmed.is_empty(),
-                    "acknowledged_tool_result": t2_ack_pong,
+                    "acknowledged_tool_result": t2_ack_challenge,
                     "continuation_status": replay_hdr,
                     "replayed_reasoning_items": replayed_count,
-                    "failure_reason": if t2_ok {
-                        None
-                    } else if t2_match == "unexpected_substitution" {
-                        Some("model_mismatch")
-                    } else if !continuation_replayed {
-                        Some("continuation_not_replayed")
-                    } else {
-                        t2_failure.or(Some("tool_result_not_acknowledged"))
+                    "reason": (c6_status == ProbeCheckStatus::Unverified).then_some(
+                        "Tool continuation succeeded functionally, but upstream did not report a model identifier"
+                    ),
+                    "failure_reason": match c6_status {
+                        ProbeCheckStatus::Passed | ProbeCheckStatus::Unverified => None,
+                        ProbeCheckStatus::Timeout => Some("timeout"),
+                        _ if t2_match == "unexpected_substitution" => Some("model_mismatch"),
+                        _ if !continuation_replayed => Some("continuation_not_replayed"),
+                        _ => t2_failure.or(Some("tool_result_not_acknowledged")),
                     }
                 }),
                 c6_start.elapsed().as_millis(),
@@ -2408,7 +2916,22 @@ pub(super) async fn run_deep_compatibility_probe(
                     json!({"reason": "Chat Completions does not support Responses encrypted reasoning replay"}),
                     0,
                 );
-            } else if !t2_ok || replay_hdr.as_deref() != Some("replayed") {
+            } else if t2_timed_out {
+                record_check(
+                    "encrypted_reasoning_replay",
+                    ProbeCheckStatus::Unverified,
+                    json!({
+                        "continuation_status": replay_hdr,
+                        "turn1_returned_reasoning_items": turn1_returned_reasoning,
+                        "replayed_reasoning_items": replayed_count,
+                        "reason": "Turn 2 continuation timed out; encrypted reasoning replay could not be verified"
+                    }),
+                    0,
+                );
+            } else if !t2_functional_ok
+                || t2_match == "unexpected_substitution"
+                || replay_hdr.as_deref() != Some("replayed")
+            {
                 record_check(
                     "encrypted_reasoning_replay",
                     ProbeCheckStatus::Failed,
@@ -2448,26 +2971,49 @@ pub(super) async fn run_deep_compatibility_probe(
         } else {
             record_check(
                 "tool_continuation",
-                ProbeCheckStatus::Failed,
-                json!({"failure_reason": "probe_total_timeout"}),
+                ProbeCheckStatus::Skipped,
+                json!({
+                    "skipped_due_to_timeout": true,
+                    "reason": "Not executed because overall deep probe deadline was reached"
+                }),
                 0,
             );
             record_check(
                 "encrypted_reasoning_replay",
-                if is_responses {
-                    ProbeCheckStatus::Unverified
-                } else {
-                    ProbeCheckStatus::Skipped
-                },
-                json!({"reason": "Skipped due to total probe timeout"}),
+                ProbeCheckStatus::Skipped,
+                json!({
+                    "skipped_due_to_timeout": true,
+                    "reason": "Not executed because overall deep probe deadline was reached"
+                }),
                 0,
             );
         }
+    } else if turn1_skipped_for_timeout || tokio::time::Instant::now() >= overall_deadline {
+        record_check(
+            "tool_continuation",
+            ProbeCheckStatus::Skipped,
+            json!({
+                "skipped_due_to_timeout": true,
+                "reason": "Not executed because overall deep probe deadline was reached"
+            }),
+            0,
+        );
+        record_check(
+            "encrypted_reasoning_replay",
+            ProbeCheckStatus::Skipped,
+            json!({
+                "skipped_due_to_timeout": true,
+                "reason": "Not executed because overall deep probe deadline was reached"
+            }),
+            0,
+        );
     } else {
         record_check(
             "tool_continuation",
-            ProbeCheckStatus::Failed,
-            json!({"failure_reason": "prerequisite_tool_call_failed"}),
+            ProbeCheckStatus::Skipped,
+            json!({
+                "reason": "Skipped because prerequisite tool_call check did not succeed"
+            }),
             0,
         );
         record_check(
@@ -2479,82 +3025,123 @@ pub(super) async fn run_deep_compatibility_probe(
             },
             json!({
                 "replayed_reasoning_items": 0,
-                "reason": "Prerequisite tool_call check failed; encrypted reasoning replay could not be verified"
+                "reason": "Prerequisite tool_call check did not succeed; encrypted reasoning replay could not be verified"
             }),
             0,
         );
     }
 
-    // 8. Selected reasoning effort compatibility check (uses user's configured/selected effort)
+    // 8. Selected reasoning effort compatibility check (uses user's configured/selected effort
+    //    and verifies an independent dynamic challenge strictly)
     let c8_start = Instant::now();
     let effort_budget = probe_budget_for_effort(selected_effort.as_deref());
     let effort_timeout = if matches!(selected_effort.as_deref(), Some("xhigh" | "max")) {
-        DEEP_PROBE_HIGH_EFFORT_CHECK_TIMEOUT
+        timeouts.high_effort_check
     } else {
-        DEEP_PROBE_BASE_CHECK_TIMEOUT
+        timeouts.base_check
     };
-    if let Some(timeout) = remaining_budget(effort_timeout) {
+    if let Some(deadline) = next_check_deadline(effort_timeout) {
+        let c8_diag: Arc<RwLock<OpenAiDiagnosticsStore>> = Default::default();
+        let per_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let c8_challenge = generate_probe_challenge("EFFORT_OK");
         let eff_req = json!({
             "model": "claude-probe",
             "max_tokens": effort_budget,
-            "messages": [{"role": "user", "content": "Reply with the single word READY."}]
+            "messages": [{
+                "role": "user",
+                "content": format!("Reply with ONLY the exact token {c8_challenge} and nothing else.")
+            }]
         });
-        let r8 = handle_create_message_with_timeout(
-            &effort_profile,
-            key,
-            &eff_req,
-            None,
-            None,
-            isolated_cache.clone(),
-            isolated_diag.clone(),
-            timeout,
-        )
-        .await;
-        let r8_status = r8.status();
-        let r8_bytes = axum::body::to_bytes(r8.into_body(), 1024 * 1024)
-            .await
-            .unwrap_or_default();
+        let call_fut = async {
+            let r8 = handle_create_message_with_deadline(
+                &effort_profile,
+                key,
+                &eff_req,
+                None,
+                None,
+                isolated_cache.clone(),
+                c8_diag.clone(),
+                per_budget,
+                Some(deadline),
+            )
+            .await;
+            let status = r8.status();
+            let bytes = axum::body::to_bytes(r8.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            (status, bytes)
+        };
+        let (r8_status, r8_bytes, outer_timed_out) =
+            match tokio::time::timeout_at(deadline, call_fut).await {
+                Ok((st, b)) => (st, b, false),
+                Err(_) => (StatusCode::GATEWAY_TIMEOUT, axum::body::Bytes::new(), true),
+            };
         let r8_val = serde_json::from_slice::<Value>(&r8_bytes).ok();
-        let r8_diag = latest_isolated_diag_record(&isolated_diag);
-        let r8_model = r8_val
+        let r8_diag = latest_isolated_diag_record(&c8_diag);
+        let r8_upstream_model = r8_diag.as_ref().and_then(|d| d.response_model.clone());
+        let r8_client_model = r8_val
             .as_ref()
             .and_then(|v| v["model"].as_str())
             .map(str::to_owned);
-        let r8_match = classify_model_match(&profile.model, r8_model.as_deref());
+        let r8_match = classify_model_match(&profile.model, r8_upstream_model.as_deref());
+        let r8_verif = model_verification_status_for_match(r8_match);
         let r8_stop = r8_val
             .as_ref()
             .and_then(|v| v["stop_reason"].as_str())
             .map(str::to_owned);
         let r8_text = extract_anthropic_text(r8_val.as_ref());
         let r8_trimmed = r8_text.trim();
+        let r8_expected = matches_exact_probe_challenge(r8_trimmed, &c8_challenge);
+        let r8_timed_out = outer_timed_out
+            || r8_status == StatusCode::GATEWAY_TIMEOUT
+            || r8_diag
+                .as_ref()
+                .is_some_and(|d| d.error_category == Some("timeout"));
         let r8_failure =
             classify_probe_failure_reason(r8_status, r8_val.as_ref(), r8_diag.as_ref());
-        let r8_ok = r8_status == StatusCode::OK
+        let r8_functional_ok = !r8_timed_out
+            && r8_status == StatusCode::OK
             && r8_stop.as_deref() == Some("end_turn")
-            && !r8_trimmed.is_empty()
-            && r8_match != "unexpected_substitution";
+            && r8_expected;
+        if !r8_timed_out && r8_status == StatusCode::OK {
+            reported_models.push(r8_upstream_model.clone());
+            observed_model_matches.push(r8_match);
+        }
+        let c8_status = if r8_timed_out {
+            ProbeCheckStatus::Timeout
+        } else if r8_match == "unexpected_substitution" || !r8_functional_ok {
+            ProbeCheckStatus::Failed
+        } else if r8_match == "unreported" {
+            ProbeCheckStatus::Unverified
+        } else {
+            ProbeCheckStatus::Passed
+        };
         record_check(
             "selected_reasoning_effort",
-            if r8_ok {
-                ProbeCheckStatus::Passed
-            } else {
-                ProbeCheckStatus::Failed
-            },
+            c8_status,
             json!({
                 "selected_effort": selected_effort_label,
                 "probe_max_tokens": effort_budget,
                 "http_status": r8_status.as_u16(),
-                "response_model": r8_model,
+                "configured_model": profile.model,
+                "upstream_reported_model": r8_upstream_model,
+                "response_model": r8_upstream_model,
+                "client_visible_model": r8_client_model,
                 "model_match": r8_match,
+                "model_verification_status": r8_verif,
+                "functional_ok": r8_functional_ok,
                 "stop_reason": r8_stop,
                 "has_text": !r8_trimmed.is_empty(),
+                "matched_expected_output": r8_expected,
                 "reasoning_tokens": r8_diag.as_ref().and_then(|d| d.usage.reasoning_tokens),
-                "failure_reason": if r8_ok {
-                    None
-                } else if r8_match == "unexpected_substitution" {
-                    Some("model_mismatch")
-                } else {
-                    r8_failure.or(Some("unexpected_effort_response"))
+                "reason": (c8_status == ProbeCheckStatus::Unverified).then_some(
+                    "Selected reasoning effort check succeeded functionally, but upstream did not report a model identifier"
+                ),
+                "failure_reason": match c8_status {
+                    ProbeCheckStatus::Passed | ProbeCheckStatus::Unverified => None,
+                    ProbeCheckStatus::Timeout => Some("timeout"),
+                    _ if r8_match == "unexpected_substitution" => Some("model_mismatch"),
+                    _ => r8_failure.or(Some("unexpected_effort_response")),
                 }
             }),
             c8_start.elapsed().as_millis(),
@@ -2562,29 +3149,70 @@ pub(super) async fn run_deep_compatibility_probe(
     } else {
         record_check(
             "selected_reasoning_effort",
-            ProbeCheckStatus::Failed,
+            ProbeCheckStatus::Skipped,
             json!({
                 "selected_effort": selected_effort_label,
-                "failure_reason": "probe_total_timeout"
+                "skipped_due_to_timeout": true,
+                "reason": "Not executed because overall deep probe deadline was reached"
             }),
             0,
         );
     }
 
-    let overall_status = if failed > 0 || passed == 0 {
-        "error"
-    } else if degraded > 0 {
-        "degraded"
-    } else if unverified > 0 {
-        "unverified"
+    let aggregate_model_match = if observed_model_matches.is_empty() {
+        "unreported"
+    } else if observed_model_matches.contains(&"unexpected_substitution") {
+        "unexpected_substitution"
+    } else if observed_model_matches.contains(&"unreported") {
+        "unreported"
+    } else if observed_model_matches.contains(&"snapshot_or_alias") {
+        "snapshot_or_alias"
     } else {
-        "ok"
+        "exact"
+    };
+    let aggregate_reported_model = reported_models.into_iter().flatten().next();
+    let aggregate_model_verification = model_verification_status_for_match(aggregate_model_match);
+
+    let overall_status =
+        if failed > 0 || timeout_count > 0 || (passed == 0 && degraded == 0 && unverified == 0) {
+            "error"
+        } else if degraded > 0 {
+            "degraded"
+        } else if unverified > 0 {
+            "unverified"
+        } else {
+            "ok"
+        };
+    let error_obj = if timeout_count > 0 && failed == 0 {
+        json!({
+            "stage": "timeout",
+            "message": format!("Deep compatibility probe timed out on {timeout_count} check(s)")
+        })
+    } else if failed > 0 || timeout_count > 0 {
+        json!({
+            "stage": "protocol",
+            "message": format!(
+                "Deep compatibility probe finished with {failed} failed and {timeout_count} timed-out check(s)"
+            )
+        })
+    } else if passed == 0 && degraded == 0 && unverified == 0 {
+        json!({
+            "stage": "protocol",
+            "message": "Deep compatibility probe completed with no verified checks"
+        })
+    } else {
+        Value::Null
     };
     json!({
         "status": overall_status,
         "mode": "deep",
         "file": profile.file_name,
         "model": profile.model,
+        "configured_model": profile.model,
+        "upstream_reported_model": aggregate_reported_model,
+        "model_match": aggregate_model_match,
+        "model_verification_status": aggregate_model_verification,
+        "model_verification_note": "A matching model_match only confirms the upstream response reported a matching model identifier; it does not prove actual backend model identity.",
         "base_probe_effort": base_effort_label,
         "effective_reasoning_effort": selected_effort_label,
         "protocol": profile.protocol.as_str(),
@@ -2595,17 +3223,11 @@ pub(super) async fn run_deep_compatibility_probe(
             "passed": passed,
             "degraded": degraded,
             "failed": failed,
+            "timeout": timeout_count,
             "skipped": skipped,
             "unverified": unverified
         },
         "checks": checks,
-        "error": if failed > 0 || passed == 0 {
-            json!({
-                "stage": "protocol",
-                "message": format!("Deep compatibility probe finished with {failed} failed check(s)")
-            })
-        } else {
-            Value::Null
-        }
+        "error": error_obj
     })
 }

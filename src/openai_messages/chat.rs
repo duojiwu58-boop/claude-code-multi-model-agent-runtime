@@ -1092,7 +1092,7 @@ impl ChatStreamTranslator {
 
             let mut blocks = std::mem::take(&mut self.tool_blocks);
             self.total_tool_arg_bytes = 0;
-            for ((_, tc_index), id) in ordered.into_iter().zip(resolved_ids.into_iter()) {
+            for ((_, tc_index), id) in ordered.into_iter().zip(resolved_ids) {
                 let block = blocks.swap_remove(&tc_index).unwrap();
                 let a_idx = self.next_content_index;
                 self.next_content_index += 1;

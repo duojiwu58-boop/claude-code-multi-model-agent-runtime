@@ -1,5 +1,6 @@
 //! Authenticated loopback HTTP relay for native Gemini, OpenAI and Anthropic APIs.
 mod gemini_messages;
+mod messages_route;
 mod openai_messages;
 mod windows_service;
 

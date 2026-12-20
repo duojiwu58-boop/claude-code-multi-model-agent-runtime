@@ -4,6 +4,31 @@ const MAX_UPSTREAM_SSE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAMED_TOOL_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
 const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(20);
 const OPENAI_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const OPENAI_DEEP_REASONING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+pub(super) fn openai_response_timeout(profile: &ProviderProfile) -> Duration {
+    if let Some(secs) = profile
+        .openai_options
+        .as_deref()
+        .and_then(|opts| opts.response_timeout_secs)
+    {
+        return Duration::from_secs(secs);
+    }
+    if profile.creation_path == "responses"
+        && matches!(profile.effective_openai_effort(), Some("xhigh" | "max"))
+    {
+        return OPENAI_DEEP_REASONING_TIMEOUT;
+    }
+    OPENAI_RESPONSE_TIMEOUT
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct RequestBuildMeta {
+    pub(super) structured_output: bool,
+    pub(super) budget_expanded: bool,
+    pub(super) budget_clamped: bool,
+    pub(super) omitted_sampling_params: bool,
+}
 
 pub(super) struct AnthropicTool {
     pub(super) name: String,
@@ -20,7 +45,16 @@ pub(super) enum ToolChoiceSpec {
 }
 
 pub(super) fn anthropic_error(status: StatusCode, error_type: &str, message: &str) -> Response {
-    (
+    anthropic_error_with_retry_after(status, error_type, message, None)
+}
+
+pub(super) fn anthropic_error_with_retry_after(
+    status: StatusCode,
+    error_type: &str,
+    message: &str,
+    retry_after: Option<&HeaderValue>,
+) -> Response {
+    let mut response = (
         status,
         Json(json!({
             "type": "error",
@@ -30,7 +64,11 @@ pub(super) fn anthropic_error(status: StatusCode, error_type: &str, message: &st
             }
         })),
     )
-        .into_response()
+        .into_response();
+    if let Some(ra) = retry_after {
+        response.headers_mut().insert("retry-after", ra.clone());
+    }
+    response
 }
 
 pub(super) fn map_upstream_error_status(status: StatusCode, message: &str) -> (StatusCode, &'static str) {
@@ -68,6 +106,40 @@ pub(super) fn map_upstream_error_status(status: StatusCode, message: &str) -> (S
     }
 }
 
+pub(super) fn sanitize_error_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Upstream OpenAI error".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") || lower.contains("<body") {
+        return "Upstream OpenAI returned an HTML error response".to_string();
+    }
+    let mut cleaned = String::with_capacity(trimmed.len().min(400));
+    let tokens = trimmed.split_whitespace();
+    let mut redact_next = false;
+    for tok in tokens {
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        if redact_next {
+            cleaned.push_str("[REDACTED]");
+            redact_next = false;
+        } else if tok.eq_ignore_ascii_case("bearer") {
+            cleaned.push_str(tok);
+            redact_next = true;
+        } else if tok.starts_with("sk-") && tok.len() >= 12 {
+            cleaned.push_str("sk-[REDACTED]");
+        } else {
+            cleaned.push_str(tok);
+        }
+        if cleaned.len() >= 400 {
+            break;
+        }
+    }
+    cleaned.chars().take(400).collect()
+}
+
 pub(super) fn safe_error_message(value: &Value) -> String {
     value
         .pointer("/error/message")
@@ -76,9 +148,8 @@ pub(super) fn safe_error_message(value: &Value) -> String {
         .or_else(|| value.pointer("/detail/message").and_then(Value::as_str))
         .or_else(|| value.get("detail").and_then(Value::as_str))
         .or_else(|| value.get("message").and_then(Value::as_str))
-        .map(str::trim)
+        .map(sanitize_error_text)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
         .unwrap_or_else(|| "Upstream OpenAI error".to_string())
 }
 
@@ -159,9 +230,10 @@ pub(super) fn estimate_anthropic_input_tokens(request: &Value) -> usize {
     (ascii_bytes.div_ceil(4) + non_ascii_bytes.div_ceil(2)).max(1)
 }
 
-pub(super) async fn read_response_bytes_limited(
+pub(super) async fn read_response_bytes_limited_with_timeout(
     response: reqwest::Response,
     limit: usize,
+    idle_timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     if response
         .content_length()
@@ -170,7 +242,7 @@ pub(super) async fn read_response_bytes_limited(
         return Err(format!("Upstream response body exceeds {limit} bytes"));
     }
     let mut body = Vec::new();
-    let mut stream = Box::pin(upstream_with_idle_timeout(response.bytes_stream(), OPENAI_RESPONSE_TIMEOUT));
+    let mut stream = Box::pin(upstream_with_idle_timeout(response.bytes_stream(), idle_timeout));
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|err| format!("Cannot read upstream response body: {err}"))?;
         if body.len().saturating_add(chunk.len()) > limit {
@@ -404,6 +476,16 @@ pub(super) fn validate_unsupported_top_level_fields(
         }
         if is_responses && !arr.is_empty() {
             return Err("OpenAI Responses API does not support 'stop_sequences'".to_string());
+        }
+    }
+    if let Some(output_config) = request.get("output_config").filter(|v| !v.is_null()) {
+        let obj = output_config
+            .as_object()
+            .ok_or_else(|| "Field 'output_config' must be a JSON object".to_string())?;
+        if let Some(effort) = obj.get("effort").filter(|v| !v.is_null()) {
+            if !effort.is_string() {
+                return Err("Field 'output_config.effort' must be a string".to_string());
+            }
         }
     }
     if let Some(container) = request.get("container").filter(|v| !v.is_null()) {

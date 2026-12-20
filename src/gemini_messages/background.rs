@@ -66,6 +66,7 @@ impl GeminiBackgroundTransport {
         let mut request = self
             .client
             .get(url)
+            .header("Api-Revision", GEMINI_API_REVISION)
             .header(self.credential_header, &self.credential_value);
         if cursor.is_none() {
             request = request.timeout(GEMINI_ARGON_REASONING_TIMEOUT);
@@ -87,7 +88,7 @@ impl GeminiBackgroundTransport {
 fn gemini_terminal_status(status: &str) -> bool {
     matches!(
         status,
-        "completed" | "requires_action" | "incomplete" | "failed" | "cancelled"
+        "completed" | "requires_action" | "requires_continuation" | "incomplete" | "failed" | "cancelled"
     )
 }
 
@@ -112,6 +113,7 @@ impl Drop for GeminiBackgroundGuard {
             runtime.spawn(async move {
                 let Ok(url) = transport.resource_url(&id, true) else { return; };
                 match transport.client.post(url).header(transport.credential_header, &transport.credential_value)
+                    .header("Api-Revision", GEMINI_API_REVISION)
                     .timeout(Duration::from_secs(10)).send().await {
                     Ok(response) if response.status().is_success() => {},
                     Ok(response) => warn!(%id, status = %response.status(), "Gemini background cancellation failed"),
@@ -455,7 +457,7 @@ async fn prepare_gemini_4_context_budget(
     } else {
         // Avoid a count round trip on ordinary short turns. Never present this as
         // an exact tokenizer result, especially for images and stored thoughts.
-        diagnostics.push("Gemini 4 context budget uses a visible-history estimate; near-limit requests use native countTokens, and upstream validates hidden stored context".to_string());
+        tracing::debug!(input_tokens = input, "Gemini 4 context budget uses a visible-history estimate; upstream validates hidden stored context");
     }
     if let Some(message) = apply_gemini_4_context_budget(profile, input, body)? {
         diagnostics.push(message);

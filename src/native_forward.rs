@@ -162,10 +162,13 @@ fn native_router(state: Arc<AppState>) -> Router {
         .route("/admin/status", get(admin_status))
         .route("/admin/profiles", get(admin_profiles))
         .route("/admin/profiles/reasoning-effort", post(admin_set_reasoning_effort))
+        .route("/admin/profiles/identity-override", post(admin_set_identity_override))
         .route("/admin/gemini-thinking-level", post(admin_set_gemini_thinking_level))
         .route("/admin/active-profile", post(admin_set_active_profile))
         .route("/admin/reload-profiles", post(admin_reload_profiles))
         .route("/admin/profiles/test", post(admin_profile_test))
+        .route("/admin/profiles/deep-test", post(admin_profile_deep_test))
+        .route("/admin/openai/diagnostics", get(admin_openai_diagnostics))
         .route("/admin/shutdown", post(admin_shutdown))
         .route_layer(middleware::from_fn_with_state(state.clone(), admin_auth));
     Router::new()
@@ -222,6 +225,16 @@ async fn admin_auth(State(state): State<Arc<AppState>>, req: Request, next: Next
     )
 }
 
+fn canonical_messages_path(path: &str) -> Option<&'static str> {
+    match path {
+        "/v1/messages" | "/v1/messages/" => Some("/v1/messages"),
+        "/v1/messages/count_tokens" | "/v1/messages/count_tokens/" => {
+            Some("/v1/messages/count_tokens")
+        }
+        _ => None,
+    }
+}
+
 async fn native_request(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let path = req.uri().path();
     let Some(first) = [Protocol::OpenAi, Protocol::Anthropic, Protocol::Gemini]
@@ -262,12 +275,20 @@ async fn native_request(State(state): State<Arc<AppState>>, req: Request) -> Res
         );
     }
     let Some(profile) = profile else {
-        return relay_error(
-            protocol,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No active native provider",
-        );
+        let message = active_provider_issue(&state)
+            .map(|issue| issue.message)
+            .unwrap_or_else(|| "No active native provider".to_string());
+        return relay_error(protocol, StatusCode::SERVICE_UNAVAILABLE, &message);
     };
+    if profile.route_messages
+        && req.method() == reqwest::Method::POST
+        && canonical_messages_path(path).is_some()
+    {
+        return match messages_route::prepare(&profile, req).await {
+            Ok(req) => forward_native(&profile, &state, req).await,
+            Err(response) => response,
+        };
+    }
     if profile.protocol == Protocol::Gemini
         && matches!(path, "/v1/messages" | "/v1/messages/count_tokens")
     {
@@ -280,9 +301,7 @@ async fn native_request(State(state): State<Arc<AppState>>, req: Request) -> Res
         }
         return gemini_messages::handle(&profile, &state, req).await;
     }
-    if profile.protocol == Protocol::OpenAi
-        && matches!(path, "/v1/messages" | "/v1/messages/count_tokens")
-    {
+    if profile.protocol == Protocol::OpenAi && canonical_messages_path(path).is_some() {
         if req.method() != reqwest::Method::POST {
             return relay_error(
                 Protocol::Anthropic,
@@ -317,6 +336,7 @@ fn forward_url(profile: &ProviderProfile, uri: &Uri) -> Result<Url, &'static str
     if !safe_path(path) {
         return Err("Invalid native resource path");
     }
+    let path = canonical_messages_path(path).unwrap_or(path);
     let base_path = profile.base_url.path().trim_end_matches('/');
     let mut url = profile.base_url.clone();
     let method_path = path

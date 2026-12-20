@@ -1,9 +1,21 @@
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_chat_request(
     profile: &ProviderProfile,
     request: &Value,
     stream: bool,
 ) -> Result<Value, String> {
+    build_chat_request_with_meta(profile, request, stream).map(|(wire, _)| wire)
+}
+
+pub(super) fn build_chat_request_with_meta(
+    profile: &ProviderProfile,
+    request: &Value,
+    stream: bool,
+) -> Result<(Value, RequestBuildMeta), String> {
     validate_unsupported_top_level_fields(request, false)?;
+    let caps = profile.openai_capabilities();
+    let mut meta = RequestBuildMeta::default();
+
     let messages_raw = request
         .get("messages")
         .and_then(Value::as_array)
@@ -49,26 +61,59 @@ pub(super) fn build_chat_request(
         body.insert("stream_options".into(), json!({"include_usage": true}));
     }
 
+    if let Some(structured) = extract_structured_output(request, &caps, &profile.model)? {
+        meta.structured_output = true;
+        body.insert("response_format".into(), structured.to_chat_response_format());
+    }
+
     if let Some(max_tokens) = request.get("max_tokens") {
         if !max_tokens.is_null() {
             let limit = max_tokens
                 .as_u64()
                 .filter(|v| *v > 0)
                 .ok_or_else(|| "Field 'max_tokens' must be a positive integer".to_string())?;
-            body.insert("max_completion_tokens".into(), json!(limit));
+            let est_input = estimate_anthropic_input_tokens(request) as u64;
+            let decision = resolve_output_budget(
+                limit,
+                profile,
+                &caps,
+                profile.effective_openai_effort(),
+                est_input,
+            )?;
+            meta.budget_expanded = decision.expanded;
+            meta.budget_clamped = decision.clamped_to_model_limit;
+            body.insert(
+                "max_completion_tokens".into(),
+                json!(decision.effective_max_output),
+            );
         }
     }
     if let Some(temp) = request.get("temperature").filter(|v| !v.is_null()) {
         if !temp.is_number() {
             return Err("Field 'temperature' must be a number".to_string());
         }
-        body.insert("temperature".into(), temp.clone());
+        if caps.supports_sampling_params {
+            body.insert("temperature".into(), temp.clone());
+        } else {
+            meta.omitted_sampling_params = true;
+        }
     }
     if let Some(top_p) = request.get("top_p").filter(|v| !v.is_null()) {
         if !top_p.is_number() {
             return Err("Field 'top_p' must be a number".to_string());
         }
-        body.insert("top_p".into(), top_p.clone());
+        if caps.supports_sampling_params {
+            body.insert("top_p".into(), top_p.clone());
+        } else {
+            meta.omitted_sampling_params = true;
+        }
+    }
+    if meta.omitted_sampling_params {
+        info!(
+            model = %profile.model,
+            family = caps.family_name(),
+            "Omitted unsupported temperature/top_p sampling parameters for reasoning model"
+        );
     }
     if let Some(stop_sequences) = request
         .get("stop_sequences")
@@ -114,7 +159,7 @@ pub(super) fn build_chat_request(
         body.insert("parallel_tool_calls".into(), json!(!disable));
     }
 
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), meta))
 }
 
 fn translate_user_message_for_chat(
@@ -183,7 +228,7 @@ fn translate_user_message_for_chat(
                 }
             }
 
-            // Emit tool messages first so they immediately follow the prior assistant tool_calls.
+            // Chat Completions requires role:tool messages immediately after assistant tool_calls.
             if user_parts.is_empty() && tool_messages.is_empty() {
                 return Err("User message contains no content blocks".to_string());
             }
@@ -226,7 +271,9 @@ fn extract_chat_tool_result_text(content: &Value, is_error: bool) -> Result<Stri
                 let text = obj
                     .get("text")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| "tool_result text block is missing string field 'text'".to_string())?;
+                    .ok_or_else(|| {
+                        "tool_result text block is missing string field 'text'".to_string()
+                    })?;
                 texts.push(text);
             }
             texts.join("\n")
@@ -326,7 +373,12 @@ fn translate_assistant_message_for_chat(
                 }
             }
             if text_parts.is_empty() && tool_calls.is_empty() {
-                if blocks.iter().any(|block| matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
+                if blocks.iter().any(|block| {
+                    matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                }) {
                     return Ok(());
                 }
                 return Err("Assistant message contains no supported content blocks".to_string());
@@ -383,10 +435,18 @@ fn map_chat_usage(usage: Option<&Value>) -> Value {
     Value::Object(map)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn translate_chat_response(
     model: &str,
     upstream: &Value,
 ) -> Result<Value, String> {
+    translate_chat_response_detailed(model, upstream).map(|detail| detail.message)
+}
+
+pub(super) fn translate_chat_response_detailed(
+    model: &str,
+    upstream: &Value,
+) -> Result<TranslatedResponseDetail, String> {
     if let Some(err) = upstream.get("error").filter(|v| !v.is_null()) {
         return Err(safe_error_message(&json!({"error": err})));
     }
@@ -394,17 +454,23 @@ pub(super) fn translate_chat_response(
         .get("choices")
         .and_then(Value::as_array)
         .filter(|c| !c.is_empty())
-        .ok_or_else(|| "Upstream Chat Completions response returned empty or missing choices".to_string())?;
+        .ok_or_else(|| {
+            "Upstream Chat Completions response returned empty or missing choices".to_string()
+        })?;
     let choice = &choices[0];
     let message = choice
         .get("message")
         .and_then(Value::as_object)
         .ok_or_else(|| "Upstream Chat Completions choice is missing 'message'".to_string())?;
+    let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
+    let is_truncated = matches!(finish_reason, Some("length" | "content_filter"));
 
     let mut content = Vec::new();
+    let mut has_visible_text = false;
     if let Some(raw_content) = message.get("content") {
         match raw_content {
             Value::String(text) if !text.is_empty() => {
+                has_visible_text = true;
                 content.push(json!({"type": "text", "text": text}));
             }
             Value::Array(parts) => {
@@ -417,6 +483,7 @@ pub(super) fn translate_chat_response(
                     }
                 }
                 if !joined.is_empty() {
+                    has_visible_text = true;
                     content.push(json!({"type": "text", "text": joined.join("")}));
                 }
             }
@@ -424,11 +491,17 @@ pub(super) fn translate_chat_response(
         }
     }
 
-    let refusal = message.get("refusal").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let refusal = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     if let Some(text) = refusal {
+        has_visible_text = true;
         content.push(json!({"type": "text", "text": text}));
     }
-    let mut has_tool_use = false;
+
+    let mut pending_tools = Vec::new();
+    let mut saw_truncated_tool = false;
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for call in tool_calls {
             let id = call
@@ -437,32 +510,63 @@ pub(super) fn translate_chat_response(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
-            let function = call
-                .get("function")
-                .and_then(Value::as_object)
-                .ok_or_else(|| "Upstream tool_call is missing 'function' object".to_string())?;
+            let function = call.get("function").and_then(Value::as_object);
             let name = function
-                .get("name")
+                .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Upstream tool_call is missing 'function.name'".to_string())?;
+                .filter(|s| !s.is_empty());
+            if function.is_none() || name.is_none() {
+                if is_truncated {
+                    saw_truncated_tool = true;
+                    continue;
+                }
+                if function.is_none() {
+                    return Err("Upstream tool_call is missing 'function' object".to_string());
+                }
+                return Err("Upstream tool_call is missing 'function.name'".to_string());
+            }
+            let function = function.unwrap();
+            let name = name.unwrap();
             let args_raw = function
                 .get("arguments")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let input = parse_tool_arguments_object(args_raw)?;
-            has_tool_use = true;
-            content.push(json!({
-                "type": "tool_use",
-                "id": id,
-                "name": name,
-                "input": input
-            }));
+            match parse_tool_arguments_object(args_raw) {
+                Ok(input) => {
+                    pending_tools.push(json!({
+                        "type": "tool_use",
+                        "id": id,
+                        "name": name,
+                        "input": input
+                    }));
+                }
+                Err(err) => {
+                    if is_truncated {
+                        saw_truncated_tool = true;
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         }
     }
 
-    let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
+    let tool_call_count = if is_truncated && saw_truncated_tool {
+        0
+    } else {
+        let count = pending_tools.len();
+        content.extend(pending_tools);
+        count
+    };
+
+    let has_tool_use = tool_call_count > 0;
     let stop_reason = map_chat_stop_reason(finish_reason, has_tool_use, refusal.is_some());
+    let truncation_reason = match finish_reason {
+        Some("length") => Some("max_output_tokens"),
+        Some("content_filter") => Some("content_filter"),
+        _ => None,
+    };
+
     let id = upstream
         .get("id")
         .and_then(Value::as_str)
@@ -473,39 +577,60 @@ pub(super) fn translate_chat_response(
         .get("model")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or(model);
+        .map(str::to_owned);
+    let usage_metrics = OpenAiUsageMetrics::from_chat_usage(upstream.get("usage"));
 
-    Ok(json!({
+    let translated = json!({
         "id": id,
         "type": "message",
         "role": "assistant",
-        "model": response_model,
+        "model": response_model.as_deref().unwrap_or(model),
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
         "usage": map_chat_usage(upstream.get("usage"))
-    }))
+    });
+
+    Ok(TranslatedResponseDetail {
+        message: translated,
+        response_model,
+        usage_metrics,
+        returned_reasoning_items: 0,
+        tool_call_count,
+        has_visible_text,
+        saw_truncated_tool,
+        truncation_reason,
+    })
 }
 
+/// Buffered until Chat stream `finalize()` so truncated tool arguments never
+/// emit partial executable tool blocks or fabricate `{}`.
 struct OpenChatToolBlock {
-    anthropic_index: Option<usize>,
     id: Option<String>,
     name: Option<String>,
-    pending_args: String,
     accumulated_args: String,
-    emitted_delta: bool,
-    closed: bool,
+    order_seq: usize,
 }
 
 pub(super) struct ChatStreamTranslator {
     message_id: String,
     model: String,
+    response_model: Option<String>,
     next_content_index: usize,
+    next_tool_order: usize,
     open_text_index: Option<usize>,
     tool_blocks: IndexMap<usize, OpenChatToolBlock>,
     finish_reason: Option<String>,
     usage: Option<Value>,
     saw_refusal: bool,
+    saw_truncated_tool: bool,
+    tool_call_count: usize,
+    emitted_visible_text: bool,
+    first_event_ms: Option<u64>,
+    first_text_ms: Option<u64>,
+    started_at: Instant,
+    final_stop_reason: Option<String>,
+    truncation_reason: Option<&'static str>,
     finished: bool,
     errored: bool,
 }
@@ -515,12 +640,22 @@ impl ChatStreamTranslator {
         Self {
             message_id: format!("msg_{}", Uuid::new_v4().simple()),
             model,
+            response_model: None,
             next_content_index: 0,
+            next_tool_order: 0,
             open_text_index: None,
             tool_blocks: IndexMap::new(),
             finish_reason: None,
             usage: None,
             saw_refusal: false,
+            saw_truncated_tool: false,
+            tool_call_count: 0,
+            emitted_visible_text: false,
+            first_event_ms: None,
+            first_text_ms: None,
+            started_at: Instant::now(),
+            final_stop_reason: None,
+            truncation_reason: None,
             finished: false,
             errored: false,
         }
@@ -564,6 +699,18 @@ impl ChatStreamTranslator {
         }
         let chunk: Value = serde_json::from_str(payload)
             .map_err(|err| format!("Invalid JSON in upstream Chat Completions SSE chunk: {err}"))?;
+        if self.first_event_ms.is_none() {
+            self.first_event_ms = Some(self.started_at.elapsed().as_millis() as u64);
+        }
+        if self.response_model.is_none() {
+            if let Some(m) = chunk
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.response_model = Some(m.to_owned());
+            }
+        }
         if chunk.get("error").is_some_and(|v| !v.is_null()) {
             self.errored = true;
             return Err(safe_error_message(&chunk));
@@ -583,10 +730,18 @@ impl ChatStreamTranslator {
         let choice = &choices[0];
         if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
             for key in ["content", "refusal"] {
-                let Some(text) = delta.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                let Some(text) = delta
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
                 self.saw_refusal |= key == "refusal";
+                if self.first_text_ms.is_none() {
+                    self.first_text_ms = Some(self.started_at.elapsed().as_millis() as u64);
+                }
+                self.emitted_visible_text = true;
                 let index = match self.open_text_index {
                     Some(idx) => idx,
                     None => {
@@ -630,18 +785,16 @@ impl ChatStreamTranslator {
                         .and_then(Value::as_u64)
                         .and_then(|v| usize::try_from(v).ok())
                         .unwrap_or(0);
-                    let entry = self
-                        .tool_blocks
-                        .entry(tc_index)
-                        .or_insert_with(|| OpenChatToolBlock {
-                            anthropic_index: None,
+                    let next_order = self.next_tool_order;
+                    let entry = self.tool_blocks.entry(tc_index).or_insert_with(|| {
+                        self.next_tool_order += 1;
+                        OpenChatToolBlock {
                             id: None,
                             name: None,
-                            pending_args: String::new(),
                             accumulated_args: String::new(),
-                            emitted_delta: false,
-                            closed: false,
-                        });
+                            order_seq: next_order,
+                        }
+                    });
                     if let Some(id) = tc
                         .get("id")
                         .and_then(Value::as_str)
@@ -656,85 +809,12 @@ impl ChatStreamTranslator {
                     {
                         entry.name = Some(name.to_owned());
                     }
-                    let arg_fragment = tc
+                    if let Some(arg_fragment) = tc
                         .pointer("/function/arguments")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !arg_fragment.is_empty() {
+                        .filter(|s| !s.is_empty())
+                    {
                         append_bounded_arguments(&mut entry.accumulated_args, arg_fragment)?;
-                    }
-                    if entry.anthropic_index.is_none() {
-                        if let Some(name) = entry.name.clone() {
-                            let anthropic_index = self.next_content_index;
-                            self.next_content_index += 1;
-                            entry.anthropic_index = Some(anthropic_index);
-                            let id = entry
-                                .id
-                                .clone()
-                                .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
-                            entry.id = Some(id.clone());
-                            push_anthropic_event(
-                                &mut events,
-                                "content_block_start",
-                                json!({
-                                    "type": "content_block_start",
-                                    "index": anthropic_index,
-                                    "content_block": {
-                                        "type": "tool_use",
-                                        "id": id,
-                                        "name": name,
-                                        "input": {}
-                                    }
-                                }),
-                            )?;
-                            if !entry.pending_args.is_empty() {
-                                let buffered = std::mem::take(&mut entry.pending_args);
-                                entry.emitted_delta = true;
-                                push_anthropic_event(
-                                    &mut events,
-                                    "content_block_delta",
-                                    json!({
-                                        "type": "content_block_delta",
-                                        "index": anthropic_index,
-                                        "delta": {
-                                            "type": "input_json_delta",
-                                            "partial_json": buffered
-                                        }
-                                    }),
-                                )?;
-                            }
-                            if !arg_fragment.is_empty() {
-                                entry.emitted_delta = true;
-                                push_anthropic_event(
-                                    &mut events,
-                                    "content_block_delta",
-                                    json!({
-                                        "type": "content_block_delta",
-                                        "index": anthropic_index,
-                                        "delta": {
-                                            "type": "input_json_delta",
-                                            "partial_json": arg_fragment
-                                        }
-                                    }),
-                                )?;
-                            }
-                        } else if !arg_fragment.is_empty() {
-                            append_bounded_arguments(&mut entry.pending_args, arg_fragment)?;
-                        }
-                    } else if let Some(anthropic_index) = entry.anthropic_index.filter(|_| !arg_fragment.is_empty()) {
-                        entry.emitted_delta = true;
-                        push_anthropic_event(
-                            &mut events,
-                            "content_block_delta",
-                            json!({
-                                "type": "content_block_delta",
-                                "index": anthropic_index,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": arg_fragment
-                                }
-                            }),
-                        )?;
                     }
                 }
             }
@@ -784,50 +864,107 @@ impl ChatStreamTranslator {
             )?;
         }
 
-        // Validate and close every tool call block in deterministic anthropic_index order.
-        let mut tool_indices: Vec<(usize, usize)> = Vec::new();
-        for (tc_index, block) in &mut self.tool_blocks {
-            if block.anthropic_index.is_none() {
-                self.errored = true;
-                return Err(format!(
-                    "Upstream streamed tool call index {tc_index} without a function name"
-                ));
+        let is_truncated = matches!(
+            self.finish_reason.as_deref(),
+            Some("length" | "content_filter")
+        );
+        self.truncation_reason = match self.finish_reason.as_deref() {
+            Some("length") => Some("max_output_tokens"),
+            Some("content_filter") => Some("content_filter"),
+            _ => None,
+        };
+
+        let mut ordered: Vec<(usize, usize)> = self
+            .tool_blocks
+            .iter()
+            .map(|(tc_index, block)| (block.order_seq, *tc_index))
+            .collect();
+        ordered.sort_by_key(|(seq, _)| *seq);
+
+        let emit_tools = if is_truncated {
+            let any_invalid = ordered.iter().any(|(_, tc_index)| {
+                let block = &self.tool_blocks[tc_index];
+                block.name.is_none() || parse_tool_arguments_object(&block.accumulated_args).is_err()
+            });
+            if any_invalid {
+                self.saw_truncated_tool = true;
+                false
+            } else {
+                true
             }
-            parse_tool_arguments_object(&block.accumulated_args)?;
-            let a_idx = block.anthropic_index.unwrap();
-            tool_indices.push((a_idx, *tc_index));
-        }
-        tool_indices.sort_by_key(|(a_idx, _)| *a_idx);
-        for (a_idx, tc_index) in tool_indices {
-            if let Some(block) = self.tool_blocks.get_mut(&tc_index) {
-                if !block.emitted_delta {
-                    push_anthropic_event(
-                        &mut events,
-                        "content_block_delta",
-                        json!({
-                            "type": "content_block_delta",
-                            "index": a_idx,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": "{}"
-                            }
-                        }),
-                    )?;
-                    block.emitted_delta = true;
+        } else {
+            for (_, tc_index) in &ordered {
+                let block = &self.tool_blocks[tc_index];
+                if block.name.is_none() {
+                    self.errored = true;
+                    return Err(format!(
+                        "Upstream streamed tool call index {tc_index} without a function name"
+                    ));
                 }
-                if !block.closed {
-                    push_anthropic_event(
-                        &mut events,
-                        "content_block_stop",
-                        json!({"type": "content_block_stop", "index": a_idx}),
-                    )?;
-                    block.closed = true;
+                if let Err(err) = parse_tool_arguments_object(&block.accumulated_args) {
+                    self.errored = true;
+                    return Err(err);
                 }
+            }
+            true
+        };
+
+        if emit_tools {
+            for (_, tc_index) in ordered {
+                let block = &self.tool_blocks[&tc_index];
+                let a_idx = self.next_content_index;
+                self.next_content_index += 1;
+                let id = block
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
+                let name = block.name.as_deref().unwrap_or("");
+                let partial_json = if block.accumulated_args.trim().is_empty() {
+                    "{}"
+                } else {
+                    block.accumulated_args.as_str()
+                };
+                push_anthropic_event(
+                    &mut events,
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start",
+                        "index": a_idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": {}
+                        }
+                    }),
+                )?;
+                push_anthropic_event(
+                    &mut events,
+                    "content_block_delta",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": a_idx,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": partial_json
+                        }
+                    }),
+                )?;
+                push_anthropic_event(
+                    &mut events,
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": a_idx}),
+                )?;
+                self.tool_call_count += 1;
             }
         }
 
-        let stop_reason =
-            map_chat_stop_reason(self.finish_reason.as_deref(), !self.tool_blocks.is_empty(), self.saw_refusal);
+        let stop_reason = map_chat_stop_reason(
+            self.finish_reason.as_deref(),
+            self.tool_call_count > 0,
+            self.saw_refusal,
+        );
+        self.final_stop_reason = Some(stop_reason.to_owned());
         push_anthropic_event(
             &mut events,
             "message_delta",

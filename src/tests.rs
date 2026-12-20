@@ -36,8 +36,9 @@ async fn reload_refreshes_proxy_and_keeps_routing_when_a_profile_is_invalid() {
     let state_path = directory.join("state.json");
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
-        openai_continuations: Default::default(), gemini_continuations: Default::default(),
-        routing: RwLock::new(ProviderRoutingState { profiles:vec![], active_file:String::new() }),
+        openai_continuations: Default::default(), openai_diagnostics: Default::default(),
+        gemini_continuations: Default::default(),
+        routing: RwLock::new(ProviderRoutingState { profiles:vec![], active_file:String::new(), ..Default::default() }),
         shutdown_tx, local_auth_token:"test".into(), fallback_api_key:None,
         settings_dir:settings.clone(), providers_dir:providers.clone(), bridge_state_path:state_path.clone(),
         listen:"127.0.0.1:18787".parse().unwrap(), gemini_proxy:Some("http://127.0.0.1:1080".into()),
@@ -215,7 +216,7 @@ async fn gemini_effort_restores_old_state_and_reaches_interactions_without_chang
     fs::write(&state_path, json!({"active_profile":"neon.json","gemini_thinking_level":"high",
         "openai_reasoning_efforts":{"openai.json":"low"}}).to_string()).unwrap();
     for (file, model, protocol) in [
-        ("neon","gemini-4-neon","gemini-interactions"),
+        ("neon","gemini-4-neon","gemini"),
         ("carbon","gemini-4-carbon","gemini-interactions"),
         ("hydrogen","gemini-4-hydrogen","gemini-interactions"),
         ("openai","test","openai-responses"),
@@ -230,7 +231,8 @@ async fn gemini_effort_restores_old_state_and_reaches_interactions_without_chang
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
         openai_continuations: Default::default(),
-        gemini_continuations: Default::default(), routing: RwLock::new(ProviderRoutingState {profiles, active_file}),
+        openai_diagnostics: Default::default(),
+        gemini_continuations: Default::default(), routing: RwLock::new(ProviderRoutingState {profiles, active_file, ..Default::default()}),
         listen, local_auth_token:"test".into(), fallback_api_key:None, settings_dir:settings,
         providers_dir:dir.clone(), bridge_state_path:state_path.clone(), shutdown_tx,
         gemini_proxy:None, admin_state_lock:Default::default(),
@@ -240,7 +242,7 @@ async fn gemini_effort_restores_old_state_and_reaches_interactions_without_chang
     let send = |path: &str, body: Value| client.post(format!("http://{bridge}{path}")).bearer_auth("test").json(&body).send();
     let status: Value = client.get(format!("http://{bridge}/admin/status")).bearer_auth("test").send().await.unwrap().json().await.unwrap();
     assert_eq!(status["gemini_thinking_level"], "high");
-    assert_eq!(status["gemini_thinking_choices"], json!(["low","medium","high","xhigh"]));
+    assert_eq!(status["gemini_thinking_choices"], json!(["default","low","medium","high","xhigh"]));
     send("/admin/gemini-thinking-level", json!({"level":"xhigh"})).await.unwrap().error_for_status().unwrap();
     send("/admin/reload-profiles", json!({})).await.unwrap().error_for_status().unwrap();
     for (file, effort) in [("carbon.json","xhigh"), ("hydrogen.json","medium")] {
@@ -259,6 +261,22 @@ async fn gemini_effort_restores_old_state_and_reaches_interactions_without_chang
     let data = read_state_object(&state_path);
     assert_eq!(data["gemini_thinking_level"], "xhigh");
     assert_eq!(data["openai_reasoning_efforts"]["openai.json"], "low");
+    send("/admin/active-profile", json!({"file":"neon.json"})).await.unwrap().error_for_status().unwrap();
+    send("/admin/gemini-thinking-level", json!({"level":"default"})).await.unwrap().error_for_status().unwrap();
+    send("/admin/reload-profiles", json!({})).await.unwrap().error_for_status().unwrap();
+    let status: Value = client.get(format!("http://{bridge}/admin/status")).bearer_auth("test").send().await.unwrap().json().await.unwrap();
+    assert_eq!(status["gemini_thinking_level"], "default");
+    assert!(read_state_object(&state_path)["gemini_thinking_level"].is_null());
+    for (thinking, effort, expected) in [
+        (json!({"type":"disabled"}), "high", "low"),
+        (json!({"type":"adaptive"}), "medium", "medium"),
+        (Value::Null, "invalid", "high"),
+    ] {
+        send("/v1/messages", json!({"model":"claude","thinking":thinking,
+            "output_config":{"effort":effort},"max_tokens":64,
+            "messages":[{"role":"user","content":"test"}]})).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap()["generation_config"]["thinking_level"], expected);
+    }
     task.abort();
     mock_task.abort();
     fs::remove_dir_all(dir).unwrap();
@@ -301,10 +319,12 @@ async fn production_router_forwards_native_requests_and_rejects_removed_paths() 
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
         openai_continuations: Default::default(),
+        openai_diagnostics: Default::default(),
         gemini_continuations: Default::default(),
         routing: RwLock::new(ProviderRoutingState {
             profiles: load_profiles(&dir, &settings, listen, None).unwrap(),
             active_file: "a.json".into(),
+            ..Default::default()
         }),
         listen,
         local_auth_token: "local-test-token".into(),
@@ -533,10 +553,12 @@ async fn native_resource_routing_handles_shared_skills_chatkit_colon_ids_and_gem
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(AppState {
         openai_continuations: Default::default(),
+        openai_diagnostics: Default::default(),
         gemini_continuations: Default::default(),
         routing: RwLock::new(ProviderRoutingState {
             profiles: load_profiles(&dir, &settings, listen, None).unwrap(),
             active_file: "openai.json".into(),
+            ..Default::default()
         }),
         listen,
         local_auth_token: "local-test-token-12345678901234567890".into(),
@@ -854,10 +876,12 @@ async fn admin_profile_test_validates_consumable_output_and_reports_transport() 
     let token = "local-probe-token-12345678901234567890";
     let state = Arc::new(AppState {
         openai_continuations: Default::default(),
+        openai_diagnostics: Default::default(),
         gemini_continuations: Default::default(),
         routing: RwLock::new(ProviderRoutingState {
             profiles: load_profiles(&dir, &settings, listen, None).unwrap(),
             active_file: "chat.json".into(),
+            ..Default::default()
         }),
         listen,
         local_auth_token: token.into(),
@@ -1263,10 +1287,12 @@ async fn openai_messages_adapter_maps_chat_and_responses_and_rejects_unsupported
     let token = "openai-msg-local-token-12345678901234567890";
     let state = Arc::new(AppState {
         openai_continuations: Default::default(),
+        openai_diagnostics: Default::default(),
         gemini_continuations: Default::default(),
         routing: RwLock::new(ProviderRoutingState {
             profiles: load_profiles(&dir, &settings, listen, None).unwrap(),
             active_file: "chat.json".into(),
+            ..Default::default()
         }),
         listen,
         local_auth_token: token.into(),
@@ -1755,10 +1781,12 @@ async fn openai_messages_streaming_handles_parallel_tools_split_utf8_failures_an
     let token = "openai-stream-local-token-123456789012345678";
     let state = Arc::new(AppState {
         openai_continuations: Default::default(),
+        openai_diagnostics: Default::default(),
         gemini_continuations: Default::default(),
         routing: RwLock::new(ProviderRoutingState {
             profiles: load_profiles(&dir, &settings, listen, None).unwrap(),
             active_file: "chat.json".into(),
+            ..Default::default()
         }),
         listen,
         local_auth_token: token.into(),
@@ -1898,6 +1926,472 @@ async fn openai_messages_streaming_handles_parallel_tools_split_utf8_failures_an
         assert_eq!(events[events.len() - 2].1["delta"]["stop_reason"], "refusal");
         assert_eq!(events.last().unwrap().0, "message_stop");
     }
+
+    task.abort();
+    mock_task.abort();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn deepseek_anthropic_reasoning_effort_controls_messages_probe_and_persistence() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let mock = Router::new().fallback(move |request: Request| {
+        let tx = tx.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let _ = tx.send((path.clone(), body)).await;
+            if path.ends_with("/count_tokens") {
+                return Json(json!({"input_tokens": 12})).into_response();
+            }
+            Json(json!({
+                "id": "msg_ds",
+                "type": "message",
+                "role": "assistant",
+                "model": "deepseek-flash",
+                "content": [{"type": "text", "text": "OK"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 2}
+            }))
+            .into_response()
+        }
+    });
+    let (upstream, mock_task) = serve_test(mock).await;
+    let dir = env::temp_dir().join(format!("deepseek-effort-{}", Uuid::new_v4()));
+    let settings = dir.join("settings");
+    fs::create_dir_all(&settings).unwrap();
+    let state_path = settings.join("state");
+    fs::write(
+        dir.join("deepseek-flash.json"),
+        json!({
+            "name": "DeepSeek V4.1 Flash",
+            "model": "deepseek-flash",
+            "protocol": "anthropic",
+            "base_url": format!("http://{upstream}/anthropic"),
+            "api_key": "ds-key",
+            "reasoning_effort": "max"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("claude-plain.json"),
+        json!({
+            "name": "Plain Anthropic",
+            "model": "claude-sonnet-4-5",
+            "protocol": "anthropic",
+            "base_url": format!("http://{upstream}"),
+            "api_key": "anth-key"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let listen = "127.0.0.1:18787".parse().unwrap();
+    let mut profiles = load_profiles(&dir, &settings, listen, None).unwrap();
+    let active_file = restore_profile_settings(&mut profiles, &state_path);
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(AppState {
+        openai_continuations: Default::default(),
+        openai_diagnostics: Default::default(),
+        gemini_continuations: Default::default(),
+        routing: RwLock::new(ProviderRoutingState {
+            profiles,
+            active_file,
+            ..Default::default()
+        }),
+        listen,
+        local_auth_token: "test".into(),
+        fallback_api_key: None,
+        settings_dir: settings,
+        providers_dir: dir.clone(),
+        bridge_state_path: state_path.clone(),
+        shutdown_tx,
+        gemini_proxy: None,
+        admin_state_lock: Default::default(),
+    });
+    let (bridge, task) = serve_test(native_router(state)).await;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("http://{bridge}{path}"))
+            .bearer_auth("test")
+            .json(&body)
+            .send()
+    };
+
+    // Initial state: deepseek-flash exposes DeepSeek choices, unlocked, defaulting to profile "max";
+    // plain Anthropic profile keeps empty choices.
+    let list: Value = client
+        .get(format!("http://{bridge}/admin/profiles"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let profiles_arr = list["profiles"].as_array().unwrap();
+    let ds = profiles_arr
+        .iter()
+        .find(|p| p["file"] == "deepseek-flash.json")
+        .unwrap();
+    assert_eq!(ds["reasoning_effort"], "max");
+    assert_eq!(
+        ds["reasoning_effort_choices"],
+        json!(["default", "none", "low", "high", "max"])
+    );
+    assert_eq!(ds["reasoning_effort_locked"], false);
+    let plain = profiles_arr
+        .iter()
+        .find(|p| p["file"] == "claude-plain.json")
+        .unwrap();
+    assert!(plain["reasoning_effort"].is_null());
+    assert_eq!(plain["reasoning_effort_choices"], json!([]));
+
+    // Unsupported effort for DeepSeek ("xhigh") and plain Anthropic are rejected.
+    assert_eq!(
+        post(
+            "/admin/profiles/reasoning-effort",
+            json!({"file": "deepseek-flash.json", "effort": "xhigh"})
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(
+            "/admin/profiles/reasoning-effort",
+            json!({"file": "claude-plain.json", "effort": "low"})
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Activate deepseek-flash and verify default profile "max" applies to /v1/messages & probe.
+    post(
+        "/admin/active-profile",
+        json!({"file": "deepseek-flash.json"}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+
+    post(
+        "/v1/messages",
+        json!({"model": "claude-opus-5-5", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let (path, wire) = rx.try_recv().unwrap();
+    assert_eq!(path, "/anthropic/v1/messages");
+    assert_eq!(wire["model"], "deepseek-flash");
+    assert_eq!(wire["thinking"], json!({"type": "enabled"}));
+    assert_eq!(wire["output_config"]["effort"], "max");
+
+    // Probe uses sufficient max_tokens and selected effort.
+    let probe: Value = post("/admin/profiles/test", json!({"file": "deepseek-flash.json"}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe["status"], "ok");
+    let (_, probe_wire) = rx.try_recv().unwrap();
+    assert_eq!(probe_wire["max_tokens"], 4096);
+    assert_eq!(probe_wire["thinking"], json!({"type": "enabled"}));
+    assert_eq!(probe_wire["output_config"]["effort"], "max");
+
+    // Hot-switch to "low", reload profiles, confirm persisted and applied to next request.
+    let updated: Value = post(
+        "/admin/profiles/reasoning-effort",
+        json!({"file": "deepseek-flash.json", "effort": "low"}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(updated["reasoning_effort"], "low");
+    post("/admin/reload-profiles", json!({}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    post(
+        "/v1/messages",
+        json!({"model": "claude-opus-5-5", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let (_, wire) = rx.try_recv().unwrap();
+    assert_eq!(wire["thinking"], json!({"type": "enabled"}));
+    assert_eq!(wire["output_config"]["effort"], "low");
+
+    // Hot-switch to "none" disables thinking and strips output_config.effort.
+    post(
+        "/admin/profiles/reasoning-effort",
+        json!({"file": "deepseek-flash.json", "effort": "none"}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    post(
+        "/v1/messages",
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let (_, wire) = rx.try_recv().unwrap();
+    assert_eq!(wire["thinking"], json!({"type": "disabled"}));
+    assert!(wire.get("output_config").is_none());
+
+    // Hot-switch to "default" persists explicit default so reload does not snap back to JSON "max".
+    post(
+        "/admin/profiles/reasoning-effort",
+        json!({"file": "deepseek-flash.json", "effort": "default"}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    post("/admin/reload-profiles", json!({}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let status: Value = client
+        .get(format!("http://{bridge}/admin/status"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["active_profile"]["reasoning_effort"], "default");
+    post(
+        "/v1/messages",
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let (_, wire) = rx.try_recv().unwrap();
+    assert_eq!(wire["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(wire["output_config"]["effort"], "high");
+
+    // count_tokens still routes model without injecting thinking/output_config.
+    post(
+        "/v1/messages/count_tokens",
+        json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let (path, wire) = rx.try_recv().unwrap();
+    assert_eq!(path, "/anthropic/v1/messages/count_tokens");
+    assert_eq!(wire["model"], "deepseek-flash");
+    assert!(wire.get("thinking").is_none());
+    assert!(wire.get("output_config").is_none());
+
+    task.abort();
+    mock_task.abort();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn deepseek_trailing_slash_messages_routes_through_prepare_and_normalizes_upstream_path() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let mock = Router::new().fallback(move |request: Request| {
+        let tx = tx.clone();
+        async move {
+            let path_and_query = request
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_owned())
+                .unwrap_or_default();
+            let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let _ = tx.send((path_and_query.clone(), body)).await;
+            if path_and_query.starts_with("/anthropic/v1/messages/count_tokens") {
+                return Json(json!({"input_tokens": 12})).into_response();
+            }
+            Json(json!({
+                "id": "msg_ds_slash",
+                "type": "message",
+                "role": "assistant",
+                "model": "deepseek-flash",
+                "content": [{"type": "text", "text": "OK"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 2}
+            }))
+            .into_response()
+        }
+    });
+    let (upstream, mock_task) = serve_test(mock).await;
+    let dir = env::temp_dir().join(format!("deepseek-slash-{}", Uuid::new_v4()));
+    let settings = dir.join("settings");
+    fs::create_dir_all(&settings).unwrap();
+    let state_path = settings.join("state");
+    fs::write(
+        dir.join("deepseek-flash.json"),
+        json!({
+            "name": "DeepSeek V4.1 Flash",
+            "model": "deepseek-flash",
+            "protocol": "anthropic",
+            "base_url": format!("http://{upstream}/anthropic"),
+            "api_key": "ds-key",
+            "reasoning_effort": "max"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let listen = "127.0.0.1:18787".parse().unwrap();
+    let mut profiles = load_profiles(&dir, &settings, listen, None).unwrap();
+    let active_file = restore_profile_settings(&mut profiles, &state_path);
+    let profile_for_url = profiles[0].clone();
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(AppState {
+        openai_continuations: Default::default(),
+        openai_diagnostics: Default::default(),
+        gemini_continuations: Default::default(),
+        routing: RwLock::new(ProviderRoutingState {
+            profiles,
+            active_file,
+            ..Default::default()
+        }),
+        listen,
+        local_auth_token: "test".into(),
+        fallback_api_key: None,
+        settings_dir: settings,
+        providers_dir: dir.clone(),
+        bridge_state_path: state_path,
+        shutdown_tx,
+        gemini_proxy: None,
+        admin_state_lock: Default::default(),
+    });
+    let (bridge, task) = serve_test(native_router(state)).await;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("http://{bridge}{path}"))
+            .header("x-api-key", "test")
+            .json(&body)
+            .send()
+    };
+
+    // Trailing-slash /v1/messages/ and normal /v1/messages both go through messages_route::prepare,
+    // normalize upstream path without trailing slash, preserve query params, rewrite model/identity/effort,
+    // and preserve tool_choice.
+    for req_path in ["/v1/messages/?beta=true&x=1", "/v1/messages?beta=true&x=1"] {
+        post(
+            req_path,
+            json!({
+                "model": "claude-opus-5-5",
+                "max_tokens": 64,
+                "system": "You are powered by the model named Claude Opus 5.5. The exact model ID is claude-opus-5-5. Keep this.",
+                "tool_choice": {"type": "tool", "name": "get_weather"},
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        let (path_and_query, wire) = rx.try_recv().unwrap();
+        assert_eq!(path_and_query, "/anthropic/v1/messages?beta=true&x=1");
+        assert_eq!(wire["model"], "deepseek-flash");
+        assert_eq!(wire["thinking"], json!({"type": "enabled"}));
+        assert_eq!(wire["output_config"]["effort"], "max");
+        assert_eq!(
+            wire["tool_choice"],
+            json!({"type": "tool", "name": "get_weather"})
+        );
+        let system = wire["system"].as_str().unwrap();
+        assert_eq!(
+            system.matches("Your upstream model is deepseek-flash.").count(),
+            1
+        );
+        assert!(system.contains("<bridge_runtime_identity>"));
+        assert!(system.contains("Keep this."));
+        assert!(!system.contains("claude-opus-5-5"));
+    }
+
+    // Trailing-slash /v1/messages/count_tokens/ and normal /v1/messages/count_tokens both rewrite
+    // model and identity, normalize upstream path, preserve query params, and do NOT inject thinking/output_config.
+    for req_path in [
+        "/v1/messages/count_tokens/?beta=true",
+        "/v1/messages/count_tokens?beta=true",
+    ] {
+        post(
+            req_path,
+            json!({
+                "model": "claude-opus-5-5",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        let (path_and_query, wire) = rx.try_recv().unwrap();
+        assert_eq!(
+            path_and_query,
+            "/anthropic/v1/messages/count_tokens?beta=true"
+        );
+        assert_eq!(wire["model"], "deepseek-flash");
+        assert!(wire.get("thinking").is_none());
+        assert!(wire.get("output_config").is_none());
+    }
+
+    // Other paths keep existing behavior (trailing slash untouched; double slash still rejected).
+    assert_eq!(
+        forward_url(&profile_for_url, &"/v1/messages/batches/?limit=5".parse().unwrap())
+            .unwrap()
+            .path(),
+        "/anthropic/v1/messages/batches/"
+    );
+    assert_eq!(
+        post(
+            "/v1/messages//",
+            json!({"model": "claude-opus-5-5", "messages": []})
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
 
     task.abort();
     mock_task.abort();

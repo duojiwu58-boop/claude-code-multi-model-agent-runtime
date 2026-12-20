@@ -27,7 +27,7 @@ axum = "=0.8.9"
 hyper = "=1.11.0"
 hyper-util = { version = "=0.1.20", features = ["tokio"] }
 reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls", "stream"] }
-serde_json = "=1.0.151"
+serde_json = { version = "=1.0.151", features = ["raw_value"] }
 tokio = { version = "=1.53.1", features = ["macros", "rt-multi-thread", "signal", "time", "io-util"] }
 tracing = "=0.1.44"
 tracing-appender = "=0.2.5"

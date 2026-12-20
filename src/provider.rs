@@ -125,19 +125,44 @@ fn provider_config_stamp(providers_dir: &Path, legacy_settings_dir: &Path) -> St
     format!("{}:{:016x}", paths.len(), hasher.finish())
 }
 
+enum BridgeStateRead {
+    Missing,
+    Loaded(Map<String, Value>),
+    Invalid(String),
+}
+
+fn read_state_checked(state_path: &Path) -> BridgeStateRead {
+    match fs::read_to_string(state_path) {
+        Ok(text) => {
+            let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Object(map)) => BridgeStateRead::Loaded(map),
+                Ok(_) => BridgeStateRead::Invalid(
+                    "Bridge state file must contain a JSON object".to_string(),
+                ),
+                Err(err) => {
+                    BridgeStateRead::Invalid(format!("Bridge state file contains invalid JSON: {err}"))
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => BridgeStateRead::Missing,
+        Err(err) => BridgeStateRead::Invalid(format!("Cannot read bridge state file: {err}")),
+    }
+}
+
+#[cfg(test)]
 fn read_state_object(state_path: &Path) -> Map<String, Value> {
-    fs::read_to_string(state_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+    match read_state_checked(state_path) {
+        BridgeStateRead::Loaded(map) => map,
+        BridgeStateRead::Missing | BridgeStateRead::Invalid(_) => Map::new(),
+    }
 }
 
 fn load_persisted_gemini_proxy(state_path: &Path) -> Option<Option<String>> {
-    let value = fs::read_to_string(state_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
-    let proxy = value.as_object()?.get("gemini_proxy")?;
+    let BridgeStateRead::Loaded(map) = read_state_checked(state_path) else {
+        return None;
+    };
+    let proxy = map.get("gemini_proxy")?;
     match proxy {
         Value::Null => Some(None),
         Value::String(value) => Some((!value.trim().is_empty()).then(|| value.trim().to_string())),
@@ -146,7 +171,20 @@ fn load_persisted_gemini_proxy(state_path: &Path) -> Option<Option<String>> {
 }
 
 fn record_listen_in_state(state_path: &Path, listen: &str) -> Result<(), String> {
-    let mut state_json = read_state_object(state_path);
+    let mut state_json = match read_state_checked(state_path) {
+        BridgeStateRead::Missing => Map::new(),
+        BridgeStateRead::Loaded(map) => map,
+        BridgeStateRead::Invalid(reason) => {
+            warn!(
+                path = %state_path.display(),
+                reason = %reason,
+                "Refusing to overwrite invalid bridge state file when recording listen address"
+            );
+            return Err(format!(
+                "Refusing to overwrite invalid bridge state file: {reason}"
+            ));
+        }
+    };
     state_json.insert("listen".to_string(), Value::String(listen.to_string()));
     write_state_atomically(state_path, &Value::Object(state_json).to_string())
 }
@@ -218,34 +256,231 @@ async fn provider_config_stamp_async(
         .map_err(|err| format!("Cannot inspect provider configuration: {err}"))
 }
 
-const OPENAI_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+// Decoupled from OpenAI effort capabilities so OpenAI model upgrades (e.g. Astra max)
+// never leak into Gemini thinking-level restoration.
+const GEMINI_PERSISTED_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
+const DEEPSEEK_EFFORT_CHOICES: &[&str] = &["default", "none", "low", "high", "max"];
 
+fn normalize_deepseek_effort(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" => Some("none"),
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" | "xhigh" => Some("high"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn apply_deepseek_effort_to_map(body: &mut Map<String, Value>, effort: &str) {
+    if effort == "none" {
+        body.insert("thinking".into(), json!({"type": "disabled"}));
+        if let Some(output_config) = body.get_mut("output_config").and_then(Value::as_object_mut) {
+            output_config.remove("effort");
+            if output_config.is_empty() {
+                body.remove("output_config");
+            }
+        }
+        return;
+    }
+    let thinking = body.entry("thinking".to_string()).or_insert_with(|| json!({}));
+    if !thinking.is_object() {
+        *thinking = json!({});
+    }
+    if let Some(obj) = thinking.as_object_mut() {
+        obj.insert("type".into(), json!("enabled"));
+        obj.remove("budget_tokens");
+    }
+    let output_config = body
+        .entry("output_config".to_string())
+        .or_insert_with(|| json!({}));
+    if !output_config.is_object() {
+        *output_config = json!({});
+    }
+    if let Some(obj) = output_config.as_object_mut() {
+        obj.insert("effort".into(), json!(effort));
+    }
+}
+
+struct ProfileRestoreOutcome {
+    active_file: String,
+    active_issue: Option<ActiveProfileIssue>,
+    should_persist_initial_selection: bool,
+}
+
+#[cfg(test)]
 fn restore_profile_settings(profiles: &mut [ProviderProfile], state_path: &Path) -> String {
-    let saved = read_state_object(state_path);
-    let gemini_level = saved.get("gemini_thinking_level").and_then(Value::as_str)
-        .filter(|level| OPENAI_EFFORTS.contains(level));
-    for profile in profiles.iter_mut().filter(|p| !gemini_messages::thinking_choices(p).is_empty()) {
-        profile.reasoning_effort = gemini_level.map(str::to_owned);
-    }
-    for profile in profiles.iter_mut().filter(|p| p.protocol == Protocol::OpenAi) {
-        profile.reasoning_effort = saved.get("openai_reasoning_efforts")
-            .and_then(|values| values.get(&profile.file_name))
+    restore_profile_settings_checked(profiles, &[], state_path).active_file
+}
+
+fn restore_profile_settings_checked(
+    profiles: &mut [ProviderProfile],
+    failed_profiles: &[ProfileLoadFailure],
+    state_path: &Path,
+) -> ProfileRestoreOutcome {
+    let state_read = read_state_checked(state_path);
+    if let BridgeStateRead::Loaded(ref saved) = state_read {
+        let gemini_level = saved
+            .get("gemini_thinking_level")
             .and_then(Value::as_str)
-            .filter(|value| OPENAI_EFFORTS.contains(value))
-            .map(str::to_owned);
-    }
-    if let Some(file_name) = saved.get("active_profile").and_then(Value::as_str) {
-        if profiles
-            .iter()
-            .any(|profile| profile.file_name == file_name)
+            .filter(|level| GEMINI_PERSISTED_LEVELS.contains(level));
+        for profile in profiles
+            .iter_mut()
+            .filter(|p| !gemini_messages::thinking_choices(p).is_empty())
         {
-            return file_name.to_owned();
+            profile.reasoning_effort = gemini_level.map(str::to_owned);
+        }
+        for profile in profiles
+            .iter_mut()
+            .filter(|p| p.protocol == Protocol::OpenAi)
+        {
+            let choices = profile.reasoning_effort_choices();
+            let saved_effort = saved
+                .get("openai_reasoning_efforts")
+                .and_then(|values| values.get(&profile.file_name))
+                .and_then(Value::as_str);
+            profile.reasoning_effort = match saved_effort {
+                Some("default") if profile.default_reasoning_effort.is_some() => {
+                    Some("default".to_owned())
+                }
+                Some("default") => None,
+                Some(value) if choices.contains(&value) => Some(value.to_owned()),
+                Some(value) => {
+                    warn!(
+                        profile = %profile.file_name,
+                        model = %profile.model,
+                        saved_effort = %value,
+                        "Ignoring persisted OpenAI reasoning effort unsupported by current model or transport"
+                    );
+                    None
+                }
+                None => None,
+            };
+        }
+        for profile in profiles.iter_mut().filter(|p| p.is_deepseek_anthropic()) {
+            profile.reasoning_effort = saved
+                .get("anthropic_reasoning_efforts")
+                .and_then(|values| values.get(&profile.file_name))
+                .and_then(Value::as_str)
+                .filter(|value| DEEPSEEK_EFFORT_CHOICES.contains(value))
+                .map(str::to_owned);
+        }
+        if let Some(overrides) = saved.get("identity_overrides").and_then(Value::as_object) {
+            for profile in profiles.iter_mut() {
+                let runtime_override = overrides
+                    .get(&profile.file_name)
+                    .and_then(Value::as_bool);
+                profile.apply_runtime_identity_override(runtime_override);
+            }
         }
     }
-    profiles
-        .first()
-        .map(|profile| profile.file_name.clone())
-        .unwrap_or_default()
+
+    match state_read {
+        BridgeStateRead::Invalid(reason) => {
+            error!(
+                path = %state_path.display(),
+                reason = %reason,
+                "Bridge state file could not be read; refusing automatic fallback to another provider"
+            );
+            ProfileRestoreOutcome {
+                active_file: String::new(),
+                active_issue: Some(ActiveProfileIssue {
+                    code: "state_file_corrupted",
+                    requested_file: None,
+                    message: format!(
+                        "Bridge state file could not be loaded ({reason}). Automatic provider fallback is disabled; explicitly select a provider."
+                    ),
+                }),
+                should_persist_initial_selection: false,
+            }
+        }
+        BridgeStateRead::Loaded(ref saved) => match saved.get("active_profile") {
+            Some(Value::String(file_name)) if !file_name.trim().is_empty() => {
+                if profiles.iter().any(|profile| profile.file_name == *file_name) {
+                    ProfileRestoreOutcome {
+                        active_file: file_name.clone(),
+                        active_issue: None,
+                        should_persist_initial_selection: false,
+                    }
+                } else if let Some(failure) = failed_profiles
+                    .iter()
+                    .find(|failure| failure.file_name == *file_name)
+                {
+                    error!(
+                        requested_profile = %file_name,
+                        reason = %failure.error,
+                        "Previously selected active provider failed to load; refusing automatic failover to another provider"
+                    );
+                    ProfileRestoreOutcome {
+                        active_file: String::new(),
+                        active_issue: Some(ActiveProfileIssue {
+                            code: "active_profile_load_failed",
+                            requested_file: Some(file_name.clone()),
+                            message: format!(
+                                "Previously active provider '{}' failed to load ({}). Automatic failover to another provider is disabled; fix the configuration or explicitly select another provider.",
+                                file_name, failure.error
+                            ),
+                        }),
+                        should_persist_initial_selection: false,
+                    }
+                } else {
+                    error!(
+                        requested_profile = %file_name,
+                        "Previously selected active provider is missing or disabled; refusing automatic failover to another provider"
+                    );
+                    ProfileRestoreOutcome {
+                        active_file: String::new(),
+                        active_issue: Some(ActiveProfileIssue {
+                            code: "active_profile_missing",
+                            requested_file: Some(file_name.clone()),
+                            message: format!(
+                                "Previously active provider '{}' was not found or is disabled. Automatic failover to another provider is disabled; restore the profile or explicitly select another provider.",
+                                file_name
+                            ),
+                        }),
+                        should_persist_initial_selection: false,
+                    }
+                }
+            }
+            Some(Value::Null) | None => select_initial_profile(profiles),
+            Some(Value::String(_)) => select_initial_profile(profiles),
+            Some(_) => {
+                error!(
+                    path = %state_path.display(),
+                    "Persisted active_profile value is invalid; refusing automatic failover to another provider"
+                );
+                ProfileRestoreOutcome {
+                    active_file: String::new(),
+                    active_issue: Some(ActiveProfileIssue {
+                        code: "state_file_corrupted",
+                        requested_file: None,
+                        message: "Persisted 'active_profile' in bridge state file is invalid. Automatic provider fallback is disabled; explicitly select a provider.".to_string(),
+                    }),
+                    should_persist_initial_selection: false,
+                }
+            }
+        },
+        BridgeStateRead::Missing => select_initial_profile(profiles),
+    }
+}
+
+fn select_initial_profile(profiles: &[ProviderProfile]) -> ProfileRestoreOutcome {
+    if let Some(first) = profiles.first() {
+        ProfileRestoreOutcome {
+            active_file: first.file_name.clone(),
+            active_issue: None,
+            should_persist_initial_selection: true,
+        }
+    } else {
+        ProfileRestoreOutcome {
+            active_file: String::new(),
+            active_issue: Some(ActiveProfileIssue {
+                code: "no_profiles_available",
+                requested_file: None,
+                message: "No valid provider profiles are available".to_string(),
+            }),
+            should_persist_initial_selection: false,
+        }
+    }
 }
 
 fn active_provider_profile(state: &AppState) -> Option<ProviderProfile> {
@@ -256,11 +491,22 @@ fn active_provider_profile(state: &AppState) -> Option<ProviderProfile> {
             poisoned.into_inner()
         }
     };
+    if routing.active_file.is_empty() {
+        return None;
+    }
     routing
         .profiles
         .iter()
         .find(|profile| profile.file_name == routing.active_file)
         .cloned()
+}
+
+fn active_provider_issue(state: &AppState) -> Option<ActiveProfileIssue> {
+    let routing = match state.routing.read() {
+        Ok(routing) => routing,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    routing.active_issue.clone()
 }
 
 fn parse_http_url(value: &str, listen: SocketAddr) -> Result<Url, String> {
@@ -362,6 +608,51 @@ fn parse_profile(
         _ => return Err("Unsupported auth_scheme".into()),
     };
     let model = profile_string(config, &["model"]).ok_or("Missing model")?;
+    // DeepSeek accepts Claude aliases but may silently select a different
+    // model with different image support. Keep plain Anthropic profiles native.
+    let label = profile_string(config, &["identity"]);
+    let identity_override = config.get("identity_override").and_then(Value::as_bool);
+    let is_deepseek_anthropic = protocol == Protocol::Anthropic
+        && (model.to_ascii_lowercase().starts_with("deepseek-")
+            || base_url.host_str().is_some_and(|host| {
+                host.trim_end_matches('.')
+                    .eq_ignore_ascii_case("api.deepseek.com")
+            }));
+    let default_reasoning_effort = if is_deepseek_anthropic {
+        profile_string(config, &["reasoning_effort", "reasoningEffort"])
+            .map(|value| {
+                normalize_deepseek_effort(&value)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("Invalid DeepSeek reasoning_effort '{value}' in '{name}'"))
+            })
+            .transpose()?
+    } else if protocol == Protocol::OpenAi {
+        let caps = openai_messages::capabilities_for_model(&model);
+        let is_responses = creation_path == "responses";
+        profile_string(config, &["reasoning_effort", "reasoningEffort"])
+            .map(|value| {
+                let lower = value.to_ascii_lowercase();
+                if lower == "default" {
+                    Ok(None)
+                } else if caps.supports_effort(&lower, is_responses) {
+                    Ok(Some(lower))
+                } else {
+                    Err(format!(
+                        "Invalid OpenAI reasoning_effort '{value}' for model '{model}' on {} in '{name}'",
+                        if is_responses { "Responses" } else { "Chat Completions" }
+                    ))
+                }
+            })
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let route_messages = protocol == Protocol::Anthropic
+        && (label.is_some() || identity_override == Some(true) || is_deepseek_anthropic);
+    let default_identity = identity_override
+        .unwrap_or(route_messages || label.is_some())
+        .then(|| label.clone().unwrap_or_else(|| model.clone()));
     let proxy_url = profile_string(config, &["proxy", "proxy_url"]).or_else(|| {
         (protocol == Protocol::Gemini)
             .then(|| gemini_proxy.map(str::to_owned))
@@ -373,15 +664,32 @@ fn parse_profile(
     } else {
         None
     };
+    let openai_options = if protocol == Protocol::OpenAi {
+        Some(Arc::new(openai_messages::parse_openai_options(
+            config,
+            &model,
+            creation_path == "responses",
+            &name,
+        )?))
+    } else {
+        None
+    };
     Ok(Some(ProviderProfile {
         gemini_options,
+        openai_options,
         context_window: config.get("context_window").and_then(Value::as_u64),
         file_name: name,
         display_name: profile_string(config, &["name"]).unwrap_or_else(|| model.clone()),
+        route_messages,
+        identity: default_identity.clone(),
+        default_identity,
+        configured_identity_label: label,
+        runtime_identity_override: None,
         model,
         protocol,
         base_url,
         creation_path,
+        default_reasoning_effort,
         reasoning_effort: None,
         endpoint,
         credential_header,
@@ -422,17 +730,48 @@ fn load_profiles(
     listen: SocketAddr,
     gemini_proxy: Option<&str>,
 ) -> Result<Vec<ProviderProfile>, String> {
+    load_profiles_detailed(dir, settings, listen, gemini_proxy, false)
+        .map(|(profiles, _)| profiles)
+}
+
+#[allow(dead_code)]
+fn load_profiles_with_policy(
+    dir: &Path,
+    settings: &Path,
+    listen: SocketAddr,
+    gemini_proxy: Option<&str>,
+    skip_invalid: bool,
+) -> Result<Vec<ProviderProfile>, String> {
+    load_profiles_detailed(dir, settings, listen, gemini_proxy, skip_invalid)
+        .map(|(profiles, _)| profiles)
+}
+
+fn load_profiles_detailed(
+    dir: &Path,
+    settings: &Path,
+    listen: SocketAddr,
+    gemini_proxy: Option<&str>,
+    skip_invalid: bool,
+) -> Result<(Vec<ProviderProfile>, Vec<ProfileLoadFailure>), String> {
     let mut profiles = Vec::new();
+    let mut failures = Vec::new();
     for path in provider_profile_paths(dir, is_native_provider_file_name)? {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let json = read_profile_json(&path)?;
-        let object = json
-            .as_object()
-            .ok_or_else(|| format!("Profile '{name}' must be an object"))?;
-        if let Some(profile) = parse_profile(name.clone(), object, listen, gemini_proxy)
-            .map_err(|e| format!("Profile '{name}': {e}"))?
-        {
-            profiles.push(profile);
+        let result = read_profile_json(&path).and_then(|json| {
+            let object = json.as_object().ok_or("Expected a profile object")?;
+            parse_profile(name.clone(), object, listen, gemini_proxy)
+        });
+        match result {
+            Ok(Some(profile)) => profiles.push(profile),
+            Ok(None) => (),
+            Err(error) if skip_invalid => {
+                warn!("Skipping invalid profile '{name}': {error}");
+                failures.push(ProfileLoadFailure {
+                    file_name: name,
+                    error,
+                });
+            }
+            Err(error) => return Err(format!("Profile '{name}': {error}")),
         }
     }
     for path in provider_profile_paths(settings, is_provider_profile_file_name)? {
@@ -450,9 +789,15 @@ fn load_profiles(
             {
                 profiles.push(p)
             }
-            Err(e) => warn!("Skipping optional legacy profile '{name}': {e}"),
+            Err(e) => {
+                warn!("Skipping optional legacy profile '{name}': {e}");
+                failures.push(ProfileLoadFailure {
+                    file_name: name,
+                    error: e,
+                });
+            }
             _ => (),
         }
     }
-    Ok(profiles)
+    Ok((profiles, failures))
 }

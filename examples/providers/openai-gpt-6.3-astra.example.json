@@ -1,0 +1,11 @@
+{
+  "name": "OpenAI GPT-6.3 Astra (Responses)",
+  "protocol": "openai-responses",
+  "model": "gpt-6.3-astra",
+  "base_url": "https://api.openai.com/v1",
+  "api_key_env": "OPENAI_API_KEY",
+  "identity_override": false,
+  "reasoning_effort": "default",
+  "reasoning_context": "auto",
+  "expand_reasoning_budget": false
+}

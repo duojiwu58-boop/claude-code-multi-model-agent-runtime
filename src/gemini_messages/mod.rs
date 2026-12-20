@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 
+const GEMINI_API_REVISION: &str = "2026-05-20";
+
 include!("support.rs");
 include!("documents.rs");
 include!("interactions.rs");
@@ -41,7 +43,7 @@ pub(super) struct GeminiOptions {
 impl Default for GeminiOptions {
     fn default() -> Self {
         Self {
-            default_reasoning_effort: Some("medium".into()),
+            default_reasoning_effort: None,
             include_thoughts: true,
             max_output_tokens: None,
             max_tool_result_chars: None,
@@ -80,13 +82,13 @@ pub(super) fn options(config: &Map<String, Value>, name: &str) -> Result<GeminiO
 }
 
 pub(super) fn thinking_choices(profile: &ProviderProfile) -> &'static [&'static str] {
-    if profile.protocol != Protocol::Gemini || profile.creation_path != "interactions" {
+    if profile.protocol != Protocol::Gemini {
         return &[];
     }
     if gemini_supports_xhigh(&profile.model) {
-        &["low", "medium", "high", "xhigh"]
+        &["default", "low", "medium", "high", "xhigh"]
     } else if is_gemini_4_model(&profile.model) || is_gemini_37_or_newer_flash_model(&profile.model) {
-        &["low", "medium", "high"]
+        &["default", "low", "medium", "high"]
     } else {
         &[]
     }
@@ -102,6 +104,17 @@ pub(super) fn effective_level(profile: &ProviderProfile) -> Option<String> {
     }
     interaction_thinking_level(&Value::Null, profile.gemini_options.as_ref()?,
         &profile.model, profile.reasoning_effort.as_deref())
+}
+
+pub(super) fn selected_level(profile: &ProviderProfile) -> Option<String> {
+    if thinking_choices(profile).is_empty() {
+        return None;
+    }
+    if !thinking_locked(profile) && profile.reasoning_effort.is_none() {
+        Some("default".into())
+    } else {
+        effective_level(profile)
+    }
 }
 
 struct InteractionProfile {
@@ -229,7 +242,7 @@ pub(super) async fn handle(native: &ProviderProfile, state: &AppState, req: Requ
             )
         }
     };
-    let request = match serde_json::from_slice(&body) {
+    let mut request = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => {
             return anthropic_error(
@@ -239,6 +252,7 @@ pub(super) async fn handle(native: &ProviderProfile, state: &AppState, req: Requ
             )
         }
     };
+    messages_route::apply_identity(native, &mut request);
     if counting {
         count_tokens(&profile, &request).await
     } else {

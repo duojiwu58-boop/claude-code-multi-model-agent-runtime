@@ -481,10 +481,12 @@ async fn http_json_and_sse_preserve_reasoning_and_count_the_actual_replayed_inpu
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let state = Arc::new(AppState {
             openai_continuations: Default::default(),
+            openai_diagnostics: Default::default(),
             gemini_continuations: Default::default(),
             routing: RwLock::new(ProviderRoutingState {
                 profiles: vec![p],
                 active_file: "replay.json".into(),
+                ..Default::default()
             }),
             shutdown_tx,
             local_auth_token: "local-fixture".into(),

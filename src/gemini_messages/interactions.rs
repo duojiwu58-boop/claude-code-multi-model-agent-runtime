@@ -126,16 +126,45 @@ fn interaction_transcript_cache_key(
     system: Option<&Value>,
     messages: &[Value],
 ) -> String {
+    // Only strip protocol metadata, never similarly named fields inside tool
+    // arguments, JSON documents or other user payloads.
+    fn strip_content_cache_control(value: &mut Value) {
+        if let Some(parts) = value.as_array_mut() {
+            for part in parts {
+                if let Some(object) = part.as_object_mut() {
+                    object.remove("cache_control");
+                    if object.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        if let Some(content) = object.get_mut("content") {
+                            strip_content_cache_control(content);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut system = system.cloned();
+    if let Some(system) = system.as_mut() {
+        strip_content_cache_control(system);
+    }
+    let mut messages = messages.to_vec();
+    for message in &mut messages {
+        if let Some(object) = message.as_object_mut() {
+            object.remove("cache_control");
+            if let Some(content) = object.get_mut("content") {
+                strip_content_cache_control(content);
+            }
+        }
+    }
     let mut digest = Sha256::new();
     digest.update(profile_file.as_bytes());
     digest.update([0]);
     if let Some(system) = system {
-        if let Ok(bytes) = serde_json::to_vec(system) {
+        if let Ok(bytes) = serde_json::to_vec(&system) {
             digest.update(bytes);
         }
     }
     digest.update([0]);
-    if let Ok(bytes) = serde_json::to_vec(messages) {
+    if let Ok(bytes) = serde_json::to_vec(&messages) {
         digest.update(bytes);
     }
     format!("{profile_file}:{:x}", digest.finalize())
@@ -1960,6 +1989,7 @@ fn interaction_thinking_level(
                                 )
                         })
                 })
+                .and_then(|level| normalize_gemini_thinking_level(level, model))
                 .map(str::to_owned)
         })
         .or_else(|| {
@@ -1970,7 +2000,11 @@ fn interaction_thinking_level(
                 .map(str::to_owned)
         })
         .or_else(|| {
-            is_gemini_4_model(model).then(|| gemini_default_thinking_level(model).to_string())
+            if is_gemini_4_model(model) {
+                Some(gemini_default_thinking_level(model).to_string())
+            } else {
+                normalize_gemini_thinking_level("medium", model).map(str::to_owned)
+            }
         })
 }
 
@@ -1980,13 +2014,16 @@ fn normalize_gemini_thinking_level<'a>(effort: &'a str, model: &str) -> Option<&
     // https://ai.google.dev/gemini-api/docs/thinking
     match effort {
         "none" | "minimal"
-            if model.starts_with("gemini-3")
+            if model.starts_with("gemini-2.5")
+                || model.starts_with("gemini-3")
                 || is_gemini_37_or_newer_flash_model(&model)
                 || is_gemini_4_model(&model) =>
         {
             Some("low")
         }
-        "none" | "minimal" | "low" => Some(effort),
+        "none" => Some("minimal"),
+        "minimal" | "low" => Some(effort),
+        "medium" if model == "gemini-3-pro-preview" => Some("high"),
         "medium" => Some("medium"),
         "xhigh" | "max" if gemini_supports_xhigh(&model) => Some("xhigh"),
         "high" | "xhigh" | "max" => Some("high"),
@@ -3034,6 +3071,7 @@ fn gemini_interaction_usage_to_anthropic(usage: &Value, fallback_input_tokens: u
         translated["reasoning_tokens"] = json!(tokens);
     }
     if let Some(tokens) = usage_token(usage, &["total_cached_tokens", "cached_tokens"]) {
+        translated["input_tokens"] = json!(input_tokens.saturating_sub(tokens));
         translated["cache_read_input_tokens"] = json!(tokens);
     }
     if let Some(tokens) = usage_token(usage, &["total_tool_use_tokens", "tool_use_tokens"]) {
@@ -3068,10 +3106,10 @@ fn attach_anthropic_inference_usage(usage: &mut Value, service_tier: Option<&str
 }
 
 fn interaction_stop_reason(status: &str, has_calls: bool) -> &'static str {
-    if has_calls || status == "requires_action" {
-        "tool_use"
-    } else if matches!(status, "incomplete" | "budget_exceeded") {
+    if matches!(status, "incomplete" | "budget_exceeded" | "requires_continuation") {
         "max_tokens"
+    } else if has_calls || status == "requires_action" {
+        "tool_use"
     } else {
         "end_turn"
     }
@@ -3332,6 +3370,7 @@ async fn forward_gemini_interactions_profile(
                 .client
                 .post(&profile.upstream_url)
                 .header(profile.credential_header, &profile.credential_value)
+                .header("Api-Revision", GEMINI_API_REVISION)
                 .json(&interaction_request);
             if stream_requested {
                 builder

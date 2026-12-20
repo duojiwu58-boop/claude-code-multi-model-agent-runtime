@@ -1,10 +1,24 @@
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_responses_request(
     profile: &ProviderProfile,
     request: &Value,
     stream: bool,
     for_count_tokens: bool,
 ) -> Result<Value, String> {
+    build_responses_request_with_meta(profile, request, stream, for_count_tokens)
+        .map(|(wire, _)| wire)
+}
+
+pub(super) fn build_responses_request_with_meta(
+    profile: &ProviderProfile,
+    request: &Value,
+    stream: bool,
+    for_count_tokens: bool,
+) -> Result<(Value, RequestBuildMeta), String> {
     validate_unsupported_top_level_fields(request, true)?;
+    let caps = profile.openai_capabilities();
+    let mut meta = RequestBuildMeta::default();
+
     let messages_raw = request
         .get("messages")
         .and_then(Value::as_array)
@@ -77,11 +91,21 @@ pub(super) fn build_responses_request(
         body.insert("parallel_tool_calls".into(), json!(!disable));
     }
 
+    // Structured Outputs: map Anthropic output_config.format -> Responses text.format.
+    // Preserved in count_tokens as /v1/responses/input_tokens supports `text`.
+    if let Some(structured) = extract_structured_output(request, &caps, &profile.model)? {
+        meta.structured_output = true;
+        body.insert(
+            "text".into(),
+            json!({ "format": structured.to_responses_text_format() }),
+        );
+    }
+
     if !for_count_tokens {
         profile.apply_reasoning_effort(&mut body);
         body.insert("stream".into(), json!(stream));
         body.insert("store".into(), json!(false));
-        // Also request encrypted reasoning from older compatible Responses APIs.
+        // Request encrypted reasoning state for stateless multi-turn replay.
         body.insert("include".into(), json!(["reasoning.encrypted_content"]));
         if let Some(max_tokens) = request.get("max_tokens") {
             if !max_tokens.is_null() {
@@ -89,24 +113,49 @@ pub(super) fn build_responses_request(
                     .as_u64()
                     .filter(|v| *v > 0)
                     .ok_or_else(|| "Field 'max_tokens' must be a positive integer".to_string())?;
-                body.insert("max_output_tokens".into(), json!(limit));
+                let est_input = estimate_anthropic_input_tokens(request) as u64;
+                let decision = resolve_output_budget(
+                    limit,
+                    profile,
+                    &caps,
+                    profile.effective_openai_effort(),
+                    est_input,
+                )?;
+                meta.budget_expanded = decision.expanded;
+                meta.budget_clamped = decision.clamped_to_model_limit;
+                body.insert("max_output_tokens".into(), json!(decision.effective_max_output));
             }
         }
         if let Some(temp) = request.get("temperature").filter(|v| !v.is_null()) {
             if !temp.is_number() {
                 return Err("Field 'temperature' must be a number".to_string());
             }
-            body.insert("temperature".into(), temp.clone());
+            if caps.supports_sampling_params {
+                body.insert("temperature".into(), temp.clone());
+            } else {
+                meta.omitted_sampling_params = true;
+            }
         }
         if let Some(top_p) = request.get("top_p").filter(|v| !v.is_null()) {
             if !top_p.is_number() {
                 return Err("Field 'top_p' must be a number".to_string());
             }
-            body.insert("top_p".into(), top_p.clone());
+            if caps.supports_sampling_params {
+                body.insert("top_p".into(), top_p.clone());
+            } else {
+                meta.omitted_sampling_params = true;
+            }
+        }
+        if meta.omitted_sampling_params {
+            info!(
+                model = %profile.model,
+                family = caps.family_name(),
+                "Omitted unsupported temperature/top_p sampling parameters for reasoning model"
+            );
         }
     }
 
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), meta))
 }
 
 fn translate_user_message_for_responses(
@@ -123,7 +172,7 @@ fn translate_user_message_for_responses(
             Ok(())
         }
         Value::Array(blocks) => {
-            let mut tool_outputs = Vec::new();
+            let mut emitted_any = false;
             let mut user_parts = Vec::new();
             for block in blocks {
                 let obj = block
@@ -146,6 +195,13 @@ fn translate_user_message_for_responses(
                         user_parts.push(json!({"type": "input_image", "image_url": url}));
                     }
                     "tool_result" => {
+                        if !user_parts.is_empty() {
+                            input_items.push(json!({
+                                "type": "message",
+                                "role": "user",
+                                "content": std::mem::take(&mut user_parts)
+                            }));
+                        }
                         let call_id = obj
                             .get("tool_use_id")
                             .and_then(Value::as_str)
@@ -162,11 +218,12 @@ fn translate_user_message_for_responses(
                             obj.get("content").unwrap_or(&Value::Null),
                             is_error,
                         )?;
-                        tool_outputs.push(json!({
+                        input_items.push(json!({
                             "type": "function_call_output",
                             "call_id": call_id,
                             "output": output
                         }));
+                        emitted_any = true;
                     }
                     other => {
                         return Err(format!(
@@ -175,16 +232,16 @@ fn translate_user_message_for_responses(
                     }
                 }
             }
-            if tool_outputs.is_empty() && user_parts.is_empty() {
-                return Err("User message contains no content blocks".to_string());
-            }
-            input_items.extend(tool_outputs);
             if !user_parts.is_empty() {
                 input_items.push(json!({
                     "type": "message",
                     "role": "user",
                     "content": user_parts
                 }));
+                emitted_any = true;
+            }
+            if !emitted_any {
+                return Err("User message contains no content blocks".to_string());
             }
             Ok(())
         }
@@ -282,8 +339,9 @@ fn translate_assistant_message_for_responses(
             Ok(())
         }
         Value::Array(blocks) => {
+            // Preserve exact interleaved order between assistant text and function_call items.
             let mut message_parts = Vec::new();
-            let mut function_calls = Vec::new();
+            let mut emitted_any = false;
             for block in blocks {
                 let obj = block
                     .as_object()
@@ -308,6 +366,13 @@ fn translate_assistant_message_for_responses(
                     }
                     "thinking" | "redacted_thinking" => {}
                     "tool_use" => {
+                        if !message_parts.is_empty() {
+                            input_items.push(json!({
+                                "type": "message",
+                                "role": "assistant",
+                                "content": std::mem::take(&mut message_parts)
+                            }));
+                        }
                         let call_id = obj
                             .get("id")
                             .and_then(Value::as_str)
@@ -332,12 +397,13 @@ fn translate_assistant_message_for_responses(
                             })?;
                         let arguments = serde_json::to_string(input)
                             .map_err(|err| format!("Cannot serialize tool_use input: {err}"))?;
-                        function_calls.push(json!({
+                        input_items.push(json!({
                             "type": "function_call",
                             "call_id": call_id,
                             "name": name,
                             "arguments": arguments
                         }));
+                        emitted_any = true;
                     }
                     other => {
                         return Err(format!(
@@ -346,20 +412,25 @@ fn translate_assistant_message_for_responses(
                     }
                 }
             }
-            if message_parts.is_empty() && function_calls.is_empty() {
-                if blocks.iter().any(|block| matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
-                    return Ok(());
-                }
-                return Err("Assistant message contains no supported content blocks".to_string());
-            }
             if !message_parts.is_empty() {
                 input_items.push(json!({
                     "type": "message",
                     "role": "assistant",
                     "content": message_parts
                 }));
+                emitted_any = true;
             }
-            input_items.extend(function_calls);
+            if !emitted_any {
+                if blocks.iter().any(|block| {
+                    matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                }) {
+                    return Ok(());
+                }
+                return Err("Assistant message contains no supported content blocks".to_string());
+            }
             Ok(())
         }
         _ => Err(
@@ -390,10 +461,28 @@ fn map_responses_usage(usage: Option<&Value>) -> Value {
     Value::Object(map)
 }
 
+pub(super) struct TranslatedResponseDetail {
+    pub(super) message: Value,
+    pub(super) response_model: Option<String>,
+    pub(super) usage_metrics: OpenAiUsageMetrics,
+    pub(super) returned_reasoning_items: usize,
+    pub(super) tool_call_count: usize,
+    pub(super) has_visible_text: bool,
+    pub(super) saw_truncated_tool: bool,
+    pub(super) truncation_reason: Option<&'static str>,
+}
+
 pub(super) fn translate_responses_response(
     model: &str,
     upstream: &Value,
 ) -> Result<Value, String> {
+    translate_responses_response_detailed(model, upstream).map(|detail| detail.message)
+}
+
+pub(super) fn translate_responses_response_detailed(
+    model: &str,
+    upstream: &Value,
+) -> Result<TranslatedResponseDetail, String> {
     if upstream.get("error").is_some_and(|v| !v.is_null()) {
         return Err(safe_error_message(upstream));
     }
@@ -422,22 +511,40 @@ pub(super) fn translate_responses_response(
         return Err(format!("Upstream OpenAI response was incomplete: {reason}"));
     }
 
-    let mut content = Vec::new();
-    let mut has_tool_use = false;
+    let is_max_tokens =
+        status == Some("incomplete") && incomplete_reason == Some("max_output_tokens");
+    let is_content_filter =
+        status == Some("incomplete") && incomplete_reason == Some("content_filter");
+
+    enum OutputEntry {
+        Text(Value),
+        Tool(Value),
+    }
+
+    let mut entries = Vec::new();
     let mut saw_refusal = false;
+    let mut saw_truncated_tool = false;
+    let mut returned_reasoning_items = 0usize;
 
     if let Some(output) = upstream.get("output").and_then(Value::as_array) {
         for item in output {
             match item.get("type").and_then(Value::as_str) {
+                Some("reasoning") => {
+                    returned_reasoning_items += 1;
+                }
                 Some("message") => {
                     if let Some(parts) = item.get("content").and_then(Value::as_array) {
                         for part in parts {
                             match part.get("type").and_then(Value::as_str) {
                                 Some("output_text" | "text") => {
-                                    if let Some(text) =
-                                        part.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                    if let Some(text) = part
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
                                     {
-                                        content.push(json!({"type": "text", "text": text}));
+                                        entries.push(OutputEntry::Text(
+                                            json!({"type": "text", "text": text}),
+                                        ));
                                     }
                                 }
                                 Some("refusal") => {
@@ -448,7 +555,9 @@ pub(super) fn translate_responses_response(
                                         .and_then(Value::as_str)
                                         .filter(|s| !s.is_empty())
                                     {
-                                        content.push(json!({"type": "text", "text": text}));
+                                        entries.push(OutputEntry::Text(
+                                            json!({"type": "text", "text": text}),
+                                        ));
                                     }
                                 }
                                 _ => {}
@@ -457,6 +566,29 @@ pub(super) fn translate_responses_response(
                     }
                 }
                 Some("function_call") => {
+                    let item_status = item.get("status").and_then(Value::as_str);
+                    let item_incomplete = matches!(item_status, Some("in_progress" | "incomplete"));
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    if item_incomplete || name.is_none() {
+                        if is_max_tokens || is_content_filter {
+                            saw_truncated_tool = true;
+                            continue;
+                        }
+                        if name.is_none() {
+                            return Err(
+                                "Upstream Responses function_call item is missing 'name'"
+                                    .to_string(),
+                            );
+                        }
+                        return Err(
+                            "Upstream Responses returned an incomplete function_call in a completed response"
+                                .to_string(),
+                        );
+                    }
+                    let name = name.unwrap();
                     let call_id = item
                         .get("call_id")
                         .or_else(|| item.get("id"))
@@ -464,25 +596,29 @@ pub(super) fn translate_responses_response(
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            "Upstream Responses function_call item is missing 'name'".to_string()
-                        })?;
                     let args_raw = item
                         .get("arguments")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let input = parse_tool_arguments_object(args_raw)?;
-                    has_tool_use = true;
-                    content.push(json!({
-                        "type": "tool_use",
-                        "id": call_id,
-                        "name": name,
-                        "input": input
-                    }));
+                    match parse_tool_arguments_object(args_raw) {
+                        Ok(input) => {
+                            entries.push(OutputEntry::Tool(json!({
+                                "type": "tool_use",
+                                "id": call_id,
+                                "name": name,
+                                "input": input
+                            })));
+                        }
+                        Err(err) => {
+                            // If truncated by max_output_tokens (and not marked completed),
+                            // drop the incomplete tool call instead of turning it into 502 or {}.
+                            if is_max_tokens && item_status != Some("completed") {
+                                saw_truncated_tool = true;
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -492,19 +628,41 @@ pub(super) fn translate_responses_response(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        content.push(json!({"type": "text", "text": text}));
+        entries.push(OutputEntry::Text(json!({"type": "text", "text": text})));
     }
 
-    let stop_reason = if status == Some("incomplete") && incomplete_reason == Some("max_output_tokens") {
-        "max_tokens"
-    } else if (status == Some("incomplete") && incomplete_reason == Some("content_filter"))
-        || saw_refusal
-    {
-        "refusal"
+    // Never return a partial parallel tool batch when max_output_tokens / content_filter
+    // truncated a tool call: keep all completed valid text and drop the incomplete batch.
+    let drop_tools = (is_max_tokens || is_content_filter) && saw_truncated_tool;
+    let mut content = Vec::with_capacity(entries.len());
+    let mut tool_call_count = 0usize;
+    let mut has_visible_text = false;
+    for entry in entries {
+        match entry {
+            OutputEntry::Text(block) => {
+                has_visible_text = true;
+                content.push(block);
+            }
+            OutputEntry::Tool(block) => {
+                if !drop_tools {
+                    tool_call_count += 1;
+                    content.push(block);
+                }
+            }
+        }
+    }
+
+    let has_tool_use = tool_call_count > 0;
+    let (stop_reason, truncation_reason) = if is_max_tokens {
+        ("max_tokens", Some("max_output_tokens"))
+    } else if is_content_filter {
+        ("refusal", Some("content_filter"))
+    } else if saw_refusal {
+        ("refusal", None)
     } else if has_tool_use {
-        "tool_use"
+        ("tool_use", None)
     } else {
-        "end_turn"
+        ("end_turn", None)
     };
 
     let id = upstream
@@ -517,18 +675,30 @@ pub(super) fn translate_responses_response(
         .get("model")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or(model);
+        .map(str::to_owned);
+    let usage_metrics = OpenAiUsageMetrics::from_responses_usage(upstream.get("usage"));
 
-    Ok(json!({
+    let message = json!({
         "id": id,
         "type": "message",
         "role": "assistant",
-        "model": response_model,
+        "model": response_model.as_deref().unwrap_or(model),
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
         "usage": map_responses_usage(upstream.get("usage"))
-    }))
+    });
+
+    Ok(TranslatedResponseDetail {
+        message,
+        response_model,
+        usage_metrics,
+        returned_reasoning_items,
+        tool_call_count,
+        has_visible_text,
+        saw_truncated_tool,
+        truncation_reason,
+    })
 }
 
 struct OpenResponsesTextBlock {
@@ -537,47 +707,32 @@ struct OpenResponsesTextBlock {
     text: String,
 }
 
+/// Buffered until the terminal response event so incomplete/truncated tool calls
+/// are never prematurely emitted as executable `tool_use` blocks or fabricated as `{}`.
 struct OpenResponsesToolBlock {
-    anthropic_index: usize,
+    call_id: String,
+    name: String,
     item_id: Option<String>,
     accumulated_args: String,
-    emitted_delta: bool,
-    closed: bool,
+    done_seen: bool,
+    item_incomplete: bool,
+    item_completed_status: bool,
 }
 
 impl OpenResponsesToolBlock {
-    fn finish(&mut self, final_args: Option<&str>, events: &mut Vec<Event>) -> Result<(), String> {
+    fn merge_final_args(&mut self, final_args: Option<&str>) -> Result<(), String> {
         if let Some(args) = final_args {
-            // Some providers send the remaining arguments only in the final item.
-            let suffix = args.strip_prefix(&self.accumulated_args)
+            let suffix = args
+                .strip_prefix(&self.accumulated_args)
                 .ok_or("Final tool arguments disagree with previously streamed arguments")?;
             if !suffix.is_empty() {
-                if self.closed {
+                if self.done_seen {
                     return Err("Tool arguments changed after the call ended".into());
                 }
                 append_bounded_arguments(&mut self.accumulated_args, suffix)?;
-                self.emitted_delta = true;
-                push_anthropic_event(events, "content_block_delta", json!({
-                    "type": "content_block_delta", "index": self.anthropic_index,
-                    "delta": {"type": "input_json_delta", "partial_json": suffix}
-                }))?;
             }
         }
-        if self.closed {
-            return Ok(());
-        }
-        // Validate at the terminal response event, which distinguishes a malformed
-        // completed call from a call truncated by max_output_tokens.
-        if !self.emitted_delta {
-            push_anthropic_event(events, "content_block_delta", json!({
-                "type": "content_block_delta", "index": self.anthropic_index,
-                "delta": {"type": "input_json_delta", "partial_json": "{}"}
-            }))?;
-        }
-        push_anthropic_event(events, "content_block_stop", json!({
-            "type": "content_block_stop", "index": self.anthropic_index
-        }))?;
-        self.closed = true;
+        self.done_seen = true;
         Ok(())
     }
 }
@@ -586,11 +741,23 @@ pub(super) struct ResponsesStreamTranslator {
     replay: Option<ResponsesReplay>,
     message_id: String,
     model: String,
+    response_model: Option<String>,
     next_content_index: usize,
     text_blocks: IndexMap<(usize, usize), OpenResponsesTextBlock>,
     tool_blocks: IndexMap<usize, OpenResponsesToolBlock>,
+    seen_sequence_numbers: std::collections::HashSet<u64>,
     has_tool_use: bool,
     saw_refusal: bool,
+    saw_truncated_tool: bool,
+    returned_reasoning_items: usize,
+    tool_call_count: usize,
+    emitted_visible_text: bool,
+    first_event_ms: Option<u64>,
+    first_text_ms: Option<u64>,
+    started_at: Instant,
+    final_stop_reason: Option<String>,
+    truncation_reason: Option<&'static str>,
+    store_outcome: Option<&'static str>,
     usage: Option<Value>,
     finished: bool,
     errored: bool,
@@ -602,11 +769,23 @@ impl ResponsesStreamTranslator {
             replay: None,
             message_id: format!("msg_{}", Uuid::new_v4().simple()),
             model,
+            response_model: None,
             next_content_index: 0,
             text_blocks: IndexMap::new(),
             tool_blocks: IndexMap::new(),
+            seen_sequence_numbers: std::collections::HashSet::new(),
             has_tool_use: false,
             saw_refusal: false,
+            saw_truncated_tool: false,
+            returned_reasoning_items: 0,
+            tool_call_count: 0,
+            emitted_visible_text: false,
+            first_event_ms: None,
+            first_text_ms: None,
+            started_at: Instant::now(),
+            final_stop_reason: None,
+            truncation_reason: None,
+            store_outcome: None,
             usage: None,
             finished: false,
             errored: false,
@@ -648,6 +827,26 @@ impl ResponsesStreamTranslator {
         }
         let event: Value = serde_json::from_str(payload)
             .map_err(|err| format!("Invalid JSON in upstream Responses SSE event: {err}"))?;
+        if self.first_event_ms.is_none() {
+            self.first_event_ms = Some(self.started_at.elapsed().as_millis() as u64);
+        }
+        // Deduplicate exact repeated SSE events carrying the same sequence_number
+        // without rejecting out-of-order deliveries.
+        if let Some(seq) = event.get("sequence_number").and_then(Value::as_u64) {
+            if self.seen_sequence_numbers.len() < 65_536 && !self.seen_sequence_numbers.insert(seq)
+            {
+                return Ok(Vec::new());
+            }
+        }
+        if self.response_model.is_none() {
+            if let Some(m) = event
+                .pointer("/response/model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.response_model = Some(m.to_owned());
+            }
+        }
         let event_type = event
             .get("type")
             .and_then(Value::as_str)
@@ -665,7 +864,7 @@ impl ResponsesStreamTranslator {
                     .unwrap_or(0);
                 if let Some(item) = event.get("item") {
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        self.open_tool_block(output_index, item, &mut events)?;
+                        self.register_tool_block(output_index, item)?;
                     }
                 }
             }
@@ -683,17 +882,54 @@ impl ResponsesStreamTranslator {
                 if let Some(part) = event.get("part") {
                     match part.get("type").and_then(Value::as_str) {
                         Some("output_text" | "text") => {
-                            self.ensure_text_block(output_index, content_index, &mut events)?;
-                            if let Some(text) =
-                                part.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
+                            let existing_text = self
+                                .text_blocks
+                                .get(&(output_index, content_index))
+                                .map(|b| b.text.clone());
+                            if existing_text.is_none() {
+                                self.ensure_text_block(output_index, content_index, &mut events)?;
+                            }
+                            if let Some(text) = part
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
                             {
-                                self.append_text(output_index, content_index, text, &mut events)?;
+                                let prev = existing_text.as_deref().unwrap_or("");
+                                if let Some(suffix) = text.strip_prefix(prev) {
+                                    if !suffix.is_empty() {
+                                        self.append_text(
+                                            output_index,
+                                            content_index,
+                                            suffix,
+                                            &mut events,
+                                        )?;
+                                    }
+                                }
                             }
                         }
                         Some("refusal") => {
                             self.saw_refusal = true;
-                            if let Some(text) = part.get("refusal").and_then(Value::as_str) {
-                                self.append_text(output_index, content_index, text, &mut events)?;
+                            if let Some(text) = part
+                                .get("refusal")
+                                .or_else(|| part.get("text"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let prev = self
+                                    .text_blocks
+                                    .get(&(output_index, content_index))
+                                    .map(|b| b.text.as_str())
+                                    .unwrap_or("");
+                                if let Some(suffix) = text.strip_prefix(prev) {
+                                    if !suffix.is_empty() {
+                                        self.append_text(
+                                            output_index,
+                                            content_index,
+                                            suffix,
+                                            &mut events,
+                                        )?;
+                                    }
+                                }
                             }
                         }
                         _ => {}
@@ -733,14 +969,20 @@ impl ResponsesStreamTranslator {
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(0);
-                let final_text = event.get("text").or_else(|| event.get("refusal"))
+                let final_text = event
+                    .get("text")
+                    .or_else(|| event.get("refusal"))
                     .or_else(|| event.pointer("/part/text"))
                     .or_else(|| event.pointer("/part/refusal"))
                     .and_then(Value::as_str);
                 if let Some(text) = final_text {
-                    let previous = self.text_blocks.get(&(output_index, content_index))
-                        .map(|block| block.text.as_str()).unwrap_or("");
-                    let suffix = text.strip_prefix(previous)
+                    let previous = self
+                        .text_blocks
+                        .get(&(output_index, content_index))
+                        .map(|block| block.text.as_str())
+                        .unwrap_or("");
+                    let suffix = text
+                        .strip_prefix(previous)
                         .ok_or("Final text disagrees with previously streamed text")?;
                     if !suffix.is_empty() {
                         self.append_text(output_index, content_index, suffix, &mut events)?;
@@ -769,30 +1011,17 @@ impl ResponsesStreamTranslator {
                             "Received function_call_arguments.delta for unknown output_index {output_index}"
                         )
                     })?;
-                    if block.closed {
+                    if block.done_seen {
                         return Err("Tool arguments changed after the call ended".into());
                     }
                     append_bounded_arguments(&mut block.accumulated_args, delta)?;
-                    block.emitted_delta = true;
-                    push_anthropic_event(
-                        &mut events,
-                        "content_block_delta",
-                        json!({
-                            "type": "content_block_delta",
-                            "index": block.anthropic_index,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": delta
-                            }
-                        }),
-                    )?;
                 }
             }
             "response.function_call_arguments.done" => {
                 let output_index = self.resolve_tool_output_index(&event)?;
                 let event_args = event.get("arguments").and_then(Value::as_str);
                 if let Some(block) = self.tool_blocks.get_mut(&output_index) {
-                    block.finish(event_args, &mut events)?;
+                    block.merge_final_args(event_args)?;
                 }
             }
             "response.output_item.done" => {
@@ -802,10 +1031,62 @@ impl ResponsesStreamTranslator {
                     .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(0);
                 if let Some(item) = event.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call")
-                        && !self.tool_blocks.contains_key(&output_index)
-                    {
-                        self.open_tool_block(output_index, item, &mut events)?;
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("reasoning") => {
+                            self.returned_reasoning_items += 1;
+                        }
+                        Some("message") => {
+                            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                                for (content_index, part) in parts.iter().enumerate() {
+                                    let kind = part.get("type").and_then(Value::as_str);
+                                    let text = match kind {
+                                        Some("output_text" | "text") => {
+                                            part.get("text").and_then(Value::as_str)
+                                        }
+                                        Some("refusal") => {
+                                            self.saw_refusal = true;
+                                            part.get("refusal")
+                                                .or_else(|| part.get("text"))
+                                                .and_then(Value::as_str)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(full) = text.filter(|s| !s.is_empty()) {
+                                        let prev = self
+                                            .text_blocks
+                                            .get(&(output_index, content_index))
+                                            .map(|b| b.text.as_str())
+                                            .unwrap_or("");
+                                        if let Some(suffix) = full.strip_prefix(prev) {
+                                            if !suffix.is_empty() {
+                                                self.append_text(
+                                                    output_index,
+                                                    content_index,
+                                                    suffix,
+                                                    &mut events,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some("function_call") => {
+                            if !self.tool_blocks.contains_key(&output_index) {
+                                self.register_tool_block(output_index, item)?;
+                            }
+                            if let Some(block) = self.tool_blocks.get_mut(&output_index) {
+                                let item_status = item.get("status").and_then(Value::as_str);
+                                if matches!(item_status, Some("in_progress" | "incomplete")) {
+                                    block.item_incomplete = true;
+                                } else if item_status == Some("completed") {
+                                    block.item_completed_status = true;
+                                }
+                                let args = item.get("arguments").and_then(Value::as_str);
+                                block.merge_final_args(args)?;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 for ((o_idx, _), block) in &mut self.text_blocks {
@@ -818,14 +1099,73 @@ impl ResponsesStreamTranslator {
                         block.closed = true;
                     }
                 }
-                if let Some(block) = self.tool_blocks.get_mut(&output_index) {
-                    let args = event.pointer("/item/arguments").and_then(Value::as_str);
-                    block.finish(args, &mut events)?;
-                }
             }
             "response.completed" => {
                 if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object()) {
                     self.usage = Some(usage.clone());
+                }
+                // Fallback when upstream provides authoritative content only inside response.completed.
+                if let Some(output) = event.pointer("/response/output").and_then(Value::as_array) {
+                    if self.returned_reasoning_items == 0 {
+                        self.returned_reasoning_items = output
+                            .iter()
+                            .filter(|item| item["type"] == "reasoning")
+                            .count();
+                    }
+                    if self.text_blocks.is_empty() && self.tool_blocks.is_empty() {
+                        for (output_index, item) in output.iter().enumerate() {
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("message") => {
+                                    if let Some(parts) =
+                                        item.get("content").and_then(Value::as_array)
+                                    {
+                                        for (c_idx, part) in parts.iter().enumerate() {
+                                            match part.get("type").and_then(Value::as_str) {
+                                                Some("output_text" | "text") => {
+                                                    if let Some(text) = part
+                                                        .get("text")
+                                                        .and_then(Value::as_str)
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        self.append_text(
+                                                            output_index,
+                                                            c_idx,
+                                                            text,
+                                                            &mut events,
+                                                        )?;
+                                                    }
+                                                }
+                                                Some("refusal") => {
+                                                    self.saw_refusal = true;
+                                                    if let Some(text) = part
+                                                        .get("refusal")
+                                                        .or_else(|| part.get("text"))
+                                                        .and_then(Value::as_str)
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        self.append_text(
+                                                            output_index,
+                                                            c_idx,
+                                                            text,
+                                                            &mut events,
+                                                        )?;
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("function_call") => {
+                                    self.register_tool_block(output_index, item)?;
+                                    if let Some(block) = self.tool_blocks.get_mut(&output_index) {
+                                        block.done_seen = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 self.close_all_open_blocks(&mut events, false)?;
                 let stop_reason = if self.has_tool_use {
@@ -841,16 +1181,28 @@ impl ResponsesStreamTranslator {
                 if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object()) {
                     self.usage = Some(usage.clone());
                 }
+                if self.returned_reasoning_items == 0 {
+                    if let Some(output) =
+                        event.pointer("/response/output").and_then(Value::as_array)
+                    {
+                        self.returned_reasoning_items = output
+                            .iter()
+                            .filter(|item| item["type"] == "reasoning")
+                            .count();
+                    }
+                }
                 let reason = event
                     .pointer("/response/incomplete_details/reason")
                     .and_then(Value::as_str);
                 match reason {
                     Some("max_output_tokens") => {
+                        self.truncation_reason = Some("max_output_tokens");
                         self.close_all_open_blocks(&mut events, true)?;
                         self.emit_terminal_stop("max_tokens", &mut events)?;
                     }
                     Some("content_filter") => {
-                        self.close_all_open_blocks(&mut events, false)?;
+                        self.truncation_reason = Some("content_filter");
+                        self.close_all_open_blocks(&mut events, true)?;
                         self.emit_terminal_stop("refusal", &mut events)?;
                     }
                     other => {
@@ -860,12 +1212,16 @@ impl ResponsesStreamTranslator {
                     }
                 }
             }
+            "response.cancelled" => {
+                self.errored = true;
+                return Err("Upstream OpenAI Responses stream was cancelled".to_string());
+            }
             "response.failed" | "error" => {
                 self.errored = true;
                 let msg = event
                     .pointer("/response/error/message")
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
+                    .map(sanitize_error_text)
                     .unwrap_or_else(|| safe_error_message(&event));
                 return Err(msg);
             }
@@ -873,7 +1229,9 @@ impl ResponsesStreamTranslator {
         }
 
         if let Some(replay) = &mut self.replay {
-            replay.observe_stream(&event, event_type, &self.model);
+            if let Some(outcome) = replay.observe_stream(&event, event_type, &self.model) {
+                self.store_outcome = Some(outcome);
+            }
         }
         Ok(events)
     }
@@ -931,20 +1289,26 @@ impl ResponsesStreamTranslator {
             return Ok(());
         }
         let idx = self.ensure_text_block(output_index, content_index, events)?;
-        self.text_blocks.get_mut(&(output_index, content_index))
-            .unwrap().text.push_str(text);
-        push_anthropic_event(events, "content_block_delta", json!({
-            "type": "content_block_delta", "index": idx,
-            "delta": {"type": "text_delta", "text": text}
-        }))
+        if self.first_text_ms.is_none() {
+            self.first_text_ms = Some(self.started_at.elapsed().as_millis() as u64);
+        }
+        self.emitted_visible_text = true;
+        self.text_blocks
+            .get_mut(&(output_index, content_index))
+            .unwrap()
+            .text
+            .push_str(text);
+        push_anthropic_event(
+            events,
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta", "index": idx,
+                "delta": {"type": "text_delta", "text": text}
+            }),
+        )
     }
 
-    fn open_tool_block(
-        &mut self,
-        output_index: usize,
-        item: &Value,
-        events: &mut Vec<Event>,
-    ) -> Result<(), String> {
+    fn register_tool_block(&mut self, output_index: usize, item: &Value) -> Result<(), String> {
         if self.tool_blocks.contains_key(&output_index) {
             return Ok(());
         }
@@ -969,52 +1333,23 @@ impl ResponsesStreamTranslator {
             .get("arguments")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let idx = self.next_content_index;
-        self.next_content_index += 1;
-        self.has_tool_use = true;
-
-        push_anthropic_event(
-            events,
-            "content_block_start",
-            json!({
-                "type": "content_block_start",
-                "index": idx,
-                "content_block": {
-                    "type": "tool_use",
-                    "id": call_id,
-                    "name": name,
-                    "input": {}
-                }
-            }),
-        )?;
+        let item_status = item.get("status").and_then(Value::as_str);
 
         let mut accumulated_args = String::new();
-        let mut emitted_delta = false;
         if !initial_args.is_empty() {
             append_bounded_arguments(&mut accumulated_args, initial_args)?;
-            emitted_delta = true;
-            push_anthropic_event(
-                events,
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": initial_args
-                    }
-                }),
-            )?;
         }
 
         self.tool_blocks.insert(
             output_index,
             OpenResponsesToolBlock {
-                anthropic_index: idx,
+                call_id,
+                name: name.to_owned(),
                 item_id,
                 accumulated_args,
-                emitted_delta,
-                closed: false,
+                done_seen: false,
+                item_incomplete: matches!(item_status, Some("in_progress" | "incomplete")),
+                item_completed_status: item_status == Some("completed"),
             },
         );
         Ok(())
@@ -1042,34 +1377,14 @@ impl ResponsesStreamTranslator {
         Err("Upstream function_call_arguments event references an unknown tool call item".to_string())
     }
 
-    fn close_all_open_blocks(&mut self, events: &mut Vec<Event>, truncated: bool) -> Result<(), String> {
+    fn close_all_open_blocks(
+        &mut self,
+        events: &mut Vec<Event>,
+        truncated: bool,
+    ) -> Result<(), String> {
         let mut to_close: Vec<usize> = Vec::new();
         for block in self.text_blocks.values_mut() {
             if !block.closed {
-                block.closed = true;
-                to_close.push(block.anthropic_index);
-            }
-        }
-        for block in self.tool_blocks.values_mut() {
-            if !truncated {
-                parse_tool_arguments_object(&block.accumulated_args)?;
-            }
-            if !block.closed {
-                if !block.emitted_delta {
-                    push_anthropic_event(
-                        events,
-                        "content_block_delta",
-                        json!({
-                            "type": "content_block_delta",
-                            "index": block.anthropic_index,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": "{}"
-                            }
-                        }),
-                    )?;
-                    block.emitted_delta = true;
-                }
                 block.closed = true;
                 to_close.push(block.anthropic_index);
             }
@@ -1082,6 +1397,86 @@ impl ResponsesStreamTranslator {
                 json!({"type": "content_block_stop", "index": idx}),
             )?;
         }
+
+        if self.tool_blocks.is_empty() {
+            return Ok(());
+        }
+
+        let mut ordered_indices: Vec<usize> = self.tool_blocks.keys().copied().collect();
+        ordered_indices.sort_unstable();
+
+        if truncated {
+            // Check whether ANY tool block is incomplete/truncated.
+            let any_truncated = ordered_indices.iter().any(|idx| {
+                let b = &self.tool_blocks[idx];
+                b.item_incomplete
+                    || (b.accumulated_args.trim().is_empty() && !b.done_seen)
+                    || parse_tool_arguments_object(&b.accumulated_args).is_err()
+            });
+            if any_truncated {
+                // Never emit unvalidated/partial tools or fabricate `{}` on truncation.
+                self.saw_truncated_tool = true;
+                self.has_tool_use = false;
+                self.tool_call_count = 0;
+                return Ok(());
+            }
+        } else {
+            // Completed response: validate EVERY tool block strictly before emitting any.
+            for idx in &ordered_indices {
+                let b = &self.tool_blocks[idx];
+                if b.item_incomplete && !b.item_completed_status {
+                    return Err(
+                        "Upstream Responses returned an incomplete function_call in a completed response"
+                            .to_string(),
+                    );
+                }
+                parse_tool_arguments_object(&b.accumulated_args)?;
+            }
+        }
+
+        for idx in ordered_indices {
+            let block = &self.tool_blocks[&idx];
+            let anthropic_index = self.next_content_index;
+            self.next_content_index += 1;
+            let partial_json = if block.accumulated_args.trim().is_empty() {
+                "{}"
+            } else {
+                block.accumulated_args.as_str()
+            };
+            push_anthropic_event(
+                events,
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": anthropic_index,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": block.call_id,
+                        "name": block.name,
+                        "input": {}
+                    }
+                }),
+            )?;
+            push_anthropic_event(
+                events,
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": anthropic_index,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": partial_json
+                    }
+                }),
+            )?;
+            push_anthropic_event(
+                events,
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": anthropic_index}),
+            )?;
+            self.has_tool_use = true;
+            self.tool_call_count += 1;
+        }
         Ok(())
     }
 
@@ -1090,6 +1485,7 @@ impl ResponsesStreamTranslator {
         stop_reason: &str,
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
+        self.final_stop_reason = Some(stop_reason.to_owned());
         push_anthropic_event(
             events,
             "message_delta",

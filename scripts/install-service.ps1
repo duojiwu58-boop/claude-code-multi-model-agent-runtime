@@ -26,13 +26,6 @@ $serviceExe = Join-Path $serviceDir 'claude-bridge.exe'
 $localTokenFile = Join-Path $serviceDir 'local-auth-token'
 $legacyServiceExe = Join-Path $serviceDir 'codex-gemini-bridge.exe'
 $logDir = Join-Path $serviceDir 'logs'
-$picturesDir = [Environment]::GetFolderPath(
-    [Environment+SpecialFolder]::MyPictures
-)
-if ([string]::IsNullOrWhiteSpace($picturesDir)) {
-    $picturesDir = Join-Path (Split-Path -Parent $ClaudeSettingsDir) 'Pictures'
-}
-$imageDir = Join-Path $picturesDir 'ClaudeCodeBridge'
 $stateDir = Join-Path $serviceDir 'state'
 $stateFile = Join-Path $stateDir 'bridge-state.json'
 $legacyPidFile = Join-Path $projectDir 'target\bridge.pid'
@@ -126,7 +119,6 @@ else {
     [System.IO.Path]::GetFullPath($ProviderConfigDir)
 }
 New-Item -ItemType Directory -Path $resolvedProviderConfigDir -Force | Out-Null
-New-Item -ItemType Directory -Path $imageDir -Force | Out-Null
 
 if (-not $SkipBuild) {
     $env:CARGO_TARGET_DIR = $buildTargetDir
@@ -325,7 +317,6 @@ $serviceEnvironment = @(
     if ($hasGeminiCredential) { "GEMINI_BRIDGE_API_KEY_PROFILE=$ApiKeyProfile" }
     "GEMINI_BRIDGE_STATE_FILE=$stateFile"
     "GEMINI_BRIDGE_LOG_DIR=$logDir"
-    "GEMINI_BRIDGE_IMAGE_DIR=$imageDir"
     "CLAUDE_SETTINGS_DIR=$ClaudeSettingsDir"
     "CLAUDE_BRIDGE_PROVIDERS_DIR=$resolvedProviderConfigDir"
     'RUST_LOG=claude_bridge=info,tower_http=info'
@@ -349,9 +340,6 @@ Grant-ServicePathAccess `
     -Rights ([Security.AccessControl.FileSystemRights]::ReadAndExecute)
 Grant-ServicePathAccess `
     -Path $logDir `
-    -Rights ([Security.AccessControl.FileSystemRights]::Modify)
-Grant-ServicePathAccess `
-    -Path $imageDir `
     -Rights ([Security.AccessControl.FileSystemRights]::Modify)
 Remove-ServicePathAccess -Path $ClaudeSettingsDir
 Grant-ServiceDirectoryBrowseAccess -Path $ClaudeSettingsDir

@@ -1,5 +1,5 @@
 async fn admin_profiles(State(state): State<Arc<AppState>>) -> Response {
-    let profiles = {
+    let (profiles, active_issue, failed_profiles) = {
         let Ok(routing) = state.routing.read() else {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -7,11 +7,18 @@ async fn admin_profiles(State(state): State<Arc<AppState>>) -> Response {
             )
                 .into_response();
         };
-        routing
+        let profiles = routing
             .profiles
             .iter()
             .map(|profile| provider_profile_json(profile, &routing.active_file))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        let active_issue = routing.active_issue.as_ref().map(ActiveProfileIssue::to_json);
+        let failed_profiles = routing
+            .failed_profiles
+            .iter()
+            .map(|f| json!({"file": f.file_name, "error": f.error}))
+            .collect::<Vec<_>>();
+        (profiles, active_issue, failed_profiles)
     };
     let config_stamp =
         match provider_config_stamp_async(state.providers_dir.clone(), state.settings_dir.clone())
@@ -28,7 +35,8 @@ async fn admin_profiles(State(state): State<Arc<AppState>>) -> Response {
         };
     Json(json!({
         "profiles": profiles,
-
+        "active_profile_issue": active_issue,
+        "failed_profiles": failed_profiles,
         "config_stamp": config_stamp,
         "settings_stamp": config_stamp
     }))
@@ -47,6 +55,12 @@ async fn admin_shutdown(State(state): State<Arc<AppState>>) -> Response {
 }
 
 fn provider_profile_json(p: &ProviderProfile, active_file: &str) -> Value {
+    let capabilities = if p.protocol == Protocol::OpenAi {
+        p.openai_capabilities()
+            .to_json(p.creation_path == "responses", p.context_window)
+    } else {
+        Value::Null
+    };
     json!({
         "file": p.file_name,
         "name": p.display_name,
@@ -55,44 +69,92 @@ fn provider_profile_json(p: &ProviderProfile, active_file: &str) -> Value {
         "proxy": p.proxy_url.as_deref().map(redact_url_credentials),
         "protocol": p.protocol.as_str(),
         "transport": p.transport_name(),
-        "reasoning_effort": if p.protocol == Protocol::OpenAi {
-            Some(p.reasoning_effort.as_deref().unwrap_or("default").to_owned())
-        } else { gemini_messages::effective_level(p) },
-        "reasoning_effort_choices": if p.protocol == Protocol::OpenAi {
-            &["default","low","medium","high","xhigh"][..]
-        } else { gemini_messages::thinking_choices(p) },
+        "reasoning_effort": p.selected_reasoning_effort(),
+        "reasoning_effort_choices": p.reasoning_effort_choices(),
         "reasoning_effort_locked": gemini_messages::thinking_locked(p),
-        "active": p.file_name == active_file
+        "identity": p.identity,
+        "identity_override": p.identity.is_some(),
+        "identity_override_default": p.default_identity.is_some(),
+        "context_window": p.effective_context_window(),
+        "capabilities": capabilities,
+        "active": !active_file.is_empty() && p.file_name == active_file
     })
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let profile = active_provider_profile(&state);
-    Json(
-        json!({"status":"ok","model":profile.as_ref().map(|p|&p.model),"active_profile":profile.as_ref().map(|p|provider_profile_json(p,&p.file_name))}),
-    )
+    // Keep unauthenticated /health minimal; never leak config paths or error details.
+    Json(json!({
+        "status": "ok",
+        "routing_ready": profile.is_some(),
+        "model": profile.as_ref().map(|p| &p.model),
+        "active_profile": profile.as_ref().map(|p| provider_profile_json(p, &p.file_name))
+    }))
 }
 
 async fn admin_status(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let profile = active_provider_profile(&state);
+    let (profile, active_issue, failed_profiles) = {
+        let routing = state.routing.read().unwrap_or_else(|e| e.into_inner());
+        let profile = if routing.active_file.is_empty() {
+            None
+        } else {
+            routing
+                .profiles
+                .iter()
+                .find(|p| p.file_name == routing.active_file)
+                .cloned()
+        };
+        let active_issue = routing.active_issue.as_ref().map(ActiveProfileIssue::to_json);
+        let failed_profiles = routing
+            .failed_profiles
+            .iter()
+            .map(|f| json!({"file": f.file_name, "error": f.error}))
+            .collect::<Vec<_>>();
+        (profile, active_issue, failed_profiles)
+    };
     let stamp =
         provider_config_stamp_async(state.providers_dir.clone(), state.settings_dir.clone())
             .await
             .ok();
-    Json(
-        json!({"status":"ok","active_profile":profile.as_ref().map(|p|provider_profile_json(p,&p.file_name)),
-        "gemini_thinking_level":profile.as_ref().and_then(gemini_messages::effective_level),
-        "gemini_thinking_choices":profile.as_ref().map(gemini_messages::thinking_choices).unwrap_or(&[]),
-        "gemini_thinking_locked":profile.as_ref().is_some_and(gemini_messages::thinking_locked),
-        "providers_dir":state.providers_dir,"settings_dir":state.settings_dir,"config_stamp":stamp,"settings_stamp":stamp}),
-    )
+    Json(json!({
+        "status": "ok",
+        "active_profile": profile.as_ref().map(|p| provider_profile_json(p, &p.file_name)),
+        "active_profile_issue": active_issue,
+        "failed_profiles": failed_profiles,
+        "gemini_thinking_level": profile.as_ref().and_then(gemini_messages::selected_level),
+        "gemini_thinking_choices": profile.as_ref().map(gemini_messages::thinking_choices).unwrap_or(&[]),
+        "gemini_thinking_locked": profile.as_ref().is_some_and(gemini_messages::thinking_locked),
+        "providers_dir": state.providers_dir,
+        "settings_dir": state.settings_dir,
+        "config_stamp": stamp,
+        "settings_stamp": stamp
+    }))
 }
 
-async fn persist_selection(state: &AppState, file: &str) -> Result<(), String> {
+async fn persist_selection(state: &AppState, file: &str, allow_recover_corrupt: bool) -> Result<(), String> {
     let path = state.bridge_state_path.clone();
     let file = file.to_owned();
+    let listen = state.listen.to_string();
     tokio::task::spawn_blocking(move || {
-        let mut data = read_state_object(&path);
+        let mut data = match read_state_checked(&path) {
+            BridgeStateRead::Missing => Map::new(),
+            BridgeStateRead::Loaded(map) => map,
+            BridgeStateRead::Invalid(reason) => {
+                if !allow_recover_corrupt {
+                    return Err(format!(
+                        "Refusing to overwrite invalid bridge state file: {reason}"
+                    ));
+                }
+                warn!(
+                    path = %path.display(),
+                    reason = %reason,
+                    "Recovering bridge state file after explicit user active-profile selection"
+                );
+                let mut fresh = Map::new();
+                fresh.insert("listen".into(), json!(listen));
+                fresh
+            }
+        };
         data.insert("active_profile".into(), json!(file));
         write_state_atomically(&path, &Value::Object(data).to_string())
     })
@@ -127,14 +189,14 @@ async fn admin_set_active_profile(
         )
             .into_response();
     };
-    if let Err(e) = persist_selection(&state, file).await {
+    if let Err(e) = persist_selection(&state, file, true).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))).into_response();
     }
-    state
-        .routing
-        .write()
-        .unwrap_or_else(|p| p.into_inner())
-        .active_file = file.into();
+    {
+        let mut routing = state.routing.write().unwrap_or_else(|p| p.into_inner());
+        routing.active_file = file.into();
+        routing.active_issue = None;
+    }
     Json(json!({"status":"ok","active_profile":provider_profile_json(&profile,file)}))
         .into_response()
 }
@@ -142,7 +204,7 @@ async fn admin_set_active_profile(
 async fn admin_reload_profiles(State(state): State<Arc<AppState>>) -> Response {
     let _transition = state.admin_state_lock.lock().await;
     let loader = state.clone();
-    let (profiles, active_file) = match tokio::task::spawn_blocking(move || {
+    let (profiles, restore) = match tokio::task::spawn_blocking(move || {
         let proxy = load_persisted_gemini_proxy(&loader.bridge_state_path)
             .unwrap_or_else(|| loader.gemini_proxy.clone());
         let mut profiles = load_profiles(
@@ -151,24 +213,124 @@ async fn admin_reload_profiles(State(state): State<Arc<AppState>>) -> Response {
             loader.listen,
             proxy.as_deref(),
         )?;
-        let active_file = restore_profile_settings(&mut profiles, &loader.bridge_state_path);
-        Ok::<_, String>((profiles, active_file))
+        let restore = restore_profile_settings_checked(&mut profiles, &[], &loader.bridge_state_path);
+        Ok::<_, String>((profiles, restore))
     })
     .await
     {
-        Ok(Ok(profiles)) => profiles,
+        Ok(Ok(result)) => result,
         Ok(Err(e)) => return (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    if let Err(e) = persist_selection(&state, &active_file).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))).into_response();
+    if restore.should_persist_initial_selection && !restore.active_file.is_empty() {
+        if let Err(e) = persist_selection(&state, &restore.active_file, false).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))).into_response();
+        }
     }
     let count = profiles.len();
+    let active_issue_json = restore.active_issue.as_ref().map(ActiveProfileIssue::to_json);
     *state.routing.write().unwrap_or_else(|p| p.into_inner()) = ProviderRoutingState {
         profiles,
-        active_file,
+        active_file: restore.active_file,
+        active_issue: restore.active_issue,
+        failed_profiles: Vec::new(),
     };
-    Json(json!({"status":"ok","profile_count":count})).into_response()
+    Json(json!({
+        "status": "ok",
+        "profile_count": count,
+        "active_profile_issue": active_issue_json
+    }))
+    .into_response()
+}
+
+async fn admin_set_identity_override(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(file) = request["file"].as_str() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing file"})),
+        )
+            .into_response();
+    };
+    let enabled = match request.get("enabled") {
+        Some(Value::Bool(v)) => Some(*v),
+        Some(Value::Null) => None,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Field 'enabled' must be a boolean or null"})),
+            )
+                .into_response()
+        }
+    };
+    let _transition = state.admin_state_lock.lock().await;
+    let key = {
+        let routing = state.routing.read().unwrap_or_else(|e| e.into_inner());
+        let Some(profile) = routing.profiles.iter().find(|p| p.file_name == file) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "Unknown native profile"})),
+            )
+                .into_response();
+        };
+        profile.file_name.clone()
+    };
+    let path = state.bridge_state_path.clone();
+    let persist_key = key.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        let mut data = match read_state_checked(&path) {
+            BridgeStateRead::Missing => Map::new(),
+            BridgeStateRead::Loaded(map) => map,
+            BridgeStateRead::Invalid(reason) => {
+                return Err(format!(
+                    "Cannot update identity override while bridge state file is invalid: {reason}"
+                ));
+            }
+        };
+        let overrides = data
+            .entry("identity_overrides")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or("Invalid persisted identity_overrides")?;
+        if let Some(flag) = enabled {
+            overrides.insert(persist_key, json!(flag));
+        } else {
+            overrides.remove(&persist_key);
+        }
+        write_state_atomically(&path, &Value::Object(data).to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|result| result);
+    if let Err(message) = saved {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": message})),
+        )
+            .into_response();
+    }
+    let mut routing = state.routing.write().unwrap_or_else(|e| e.into_inner());
+    let active_file = routing.active_file.clone();
+    let Some(profile) = routing.profiles.iter_mut().find(|p| p.file_name == key) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Unknown native profile"})),
+        )
+            .into_response();
+    };
+    profile.apply_runtime_identity_override(enabled);
+    Json(provider_profile_json(profile, &active_file)).into_response()
+}
+
+async fn admin_openai_diagnostics(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let snapshot = state
+        .openai_diagnostics
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot_json();
+    Json(snapshot)
 }
 
 async fn admin_set_reasoning_effort(
@@ -188,40 +350,73 @@ async fn admin_set_gemini_thinking_level(
 }
 
 async fn set_profile_effort(state: &AppState, file: Option<&str>, value: &Value) -> Response {
-    let effort = match value.as_str() {
-        Some("default") => None,
-        Some(value) if OPENAI_EFFORTS.contains(&value) => Some(value.to_owned()),
-        _ => return (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid reasoning effort"}))).into_response(),
+    let Some(requested) = value.as_str() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid reasoning effort"}))).into_response();
     };
     let _transition = state.admin_state_lock.lock().await;
-    let (index, gemini, key) = {
+    let (protocol, key, has_default_effort) = {
         let routing = state.routing.read().unwrap_or_else(|e| e.into_inner());
         let selected_file = file.unwrap_or(&routing.active_file);
-        let Some((i, p)) = routing.profiles.iter().enumerate().find(|(_, p)| p.file_name == selected_file) else {
+        let Some(p) = routing.profiles.iter().find(|p| p.file_name == selected_file) else {
             return (StatusCode::NOT_FOUND, Json(json!({"error":"Unknown native profile"}))).into_response();
         };
         if p.protocol == Protocol::Gemini && gemini_messages::thinking_locked(p) {
             return (StatusCode::BAD_REQUEST, Json(json!({"error":"Gemini thinking level is locked by the profile"}))).into_response();
         }
-        if !(file.is_some() && p.protocol == Protocol::OpenAi)
-            && !effort.as_deref().is_some_and(|level| gemini_messages::thinking_choices(p).contains(&level)) {
+        if file.is_none() && p.protocol != Protocol::Gemini {
             return (StatusCode::BAD_REQUEST, Json(json!({"error":"Thinking level is unsupported by this profile"}))).into_response();
         }
-        (i, p.protocol == Protocol::Gemini, p.file_name.clone())
+        let choices = p.reasoning_effort_choices();
+        if !choices.contains(&requested) {
+            let message = if choices.is_empty() {
+                "Thinking level is unsupported by this profile"
+            } else {
+                "Invalid reasoning effort"
+            };
+            return (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response();
+        }
+        (p.protocol, p.file_name.clone(), p.default_reasoning_effort.is_some())
+    };
+    let effort = match (protocol, requested) {
+        (Protocol::Anthropic | Protocol::OpenAi, "default") if has_default_effort => {
+            Some("default".to_owned())
+        }
+        (_, "default") => None,
+        (_, value) => Some(value.to_owned()),
     };
     let path = state.bridge_state_path.clone();
     let selected = effort.clone();
+    let persist_key = key.clone();
     let saved = tokio::task::spawn_blocking(move || {
-        let mut data = read_state_object(&path);
-        if gemini {
-            data.insert("gemini_thinking_level".into(), json!(selected));
-        } else {
-            let efforts = data.entry("openai_reasoning_efforts").or_insert_with(|| json!({}))
-                .as_object_mut().ok_or("Invalid persisted reasoning efforts")?;
-            if let Some(value) = selected {
-                efforts.insert(key, json!(value));
-            } else {
-                efforts.remove(&key);
+        let mut data = match read_state_checked(&path) {
+            BridgeStateRead::Missing => Map::new(),
+            BridgeStateRead::Loaded(map) => map,
+            BridgeStateRead::Invalid(reason) => {
+                return Err(format!(
+                    "Cannot update reasoning effort while bridge state file is invalid: {reason}"
+                ));
+            }
+        };
+        match protocol {
+            Protocol::Gemini => {
+                data.insert("gemini_thinking_level".into(), json!(selected));
+            }
+            Protocol::OpenAi | Protocol::Anthropic => {
+                let field = if protocol == Protocol::OpenAi {
+                    "openai_reasoning_efforts"
+                } else {
+                    "anthropic_reasoning_efforts"
+                };
+                let efforts = data
+                    .entry(field)
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or("Invalid persisted reasoning efforts")?;
+                if let Some(value) = selected {
+                    efforts.insert(persist_key, json!(value));
+                } else {
+                    efforts.remove(&persist_key);
+                }
             }
         }
         write_state_atomically(&path, &Value::Object(data).to_string())
@@ -230,17 +425,24 @@ async fn set_profile_effort(state: &AppState, file: Option<&str>, value: &Value)
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":message}))).into_response();
     }
     let mut routing = state.routing.write().unwrap_or_else(|e| e.into_inner());
-    if gemini {
+    let active_file = routing.active_file.clone();
+    if protocol == Protocol::Gemini {
         for profile in routing.profiles.iter_mut().filter(|p| !gemini_messages::thinking_choices(p).is_empty()) {
             profile.reasoning_effort.clone_from(&effort);
         }
         if file.is_none() {
             return Json(json!({"status":"ok","gemini_thinking_level":effort})).into_response();
         }
-    } else {
-        routing.profiles[index].reasoning_effort = effort;
+        let Some(profile) = routing.profiles.iter().find(|p| p.file_name == key) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"error":"Unknown native profile"}))).into_response();
+        };
+        return Json(provider_profile_json(profile, &active_file)).into_response();
     }
-    Json(provider_profile_json(&routing.profiles[index], &routing.active_file)).into_response()
+    let Some(profile) = routing.profiles.iter_mut().find(|p| p.file_name == key) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"Unknown native profile"}))).into_response();
+    };
+    profile.reasoning_effort = effort;
+    Json(provider_profile_json(profile, &active_file)).into_response()
 }
 
 fn extract_probe_error_detail(body: &[u8]) -> Option<String> {
@@ -572,10 +774,69 @@ fn validate_probe_response(
     }
 }
 
+fn classify_model_match(configured: &str, returned: Option<&str>) -> &'static str {
+    let Some(returned) = returned.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "unreported";
+    };
+    let cfg = configured.trim().to_ascii_lowercase();
+    let ret = returned.to_ascii_lowercase();
+    if cfg == ret {
+        return "exact";
+    }
+    if ret.starts_with(&format!("{cfg}-"))
+        || ret.starts_with(&format!("{cfg}."))
+        || ret.starts_with(&format!("{cfg}:"))
+        || cfg.starts_with(&format!("{ret}-"))
+        || ret.rsplit_once('/').is_some_and(|(_, tail)| {
+            tail == cfg || tail.starts_with(&format!("{cfg}-"))
+        })
+    {
+        return "snapshot_or_alias";
+    }
+    "unexpected_substitution"
+}
+
+fn extract_probe_metadata(path: &str, body: &[u8]) -> (Option<String>, Value) {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return (None, Value::Null);
+    };
+    let response_model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let usage = match path {
+        "/v1/responses" => {
+            let m = openai_messages::OpenAiUsageMetrics::from_responses_usage(value.get("usage"));
+            json!({
+                "input_tokens": m.input_tokens,
+                "output_tokens": m.output_tokens,
+                "cached_tokens": m.cached_tokens,
+                "reasoning_tokens": m.reasoning_tokens
+            })
+        }
+        "/v1/chat/completions" => {
+            let m = openai_messages::OpenAiUsageMetrics::from_chat_usage(value.get("usage"));
+            json!({
+                "input_tokens": m.input_tokens,
+                "output_tokens": m.output_tokens,
+                "cached_tokens": m.cached_tokens,
+                "reasoning_tokens": m.reasoning_tokens
+            })
+        }
+        _ => value.get("usage").cloned().unwrap_or(Value::Null),
+    };
+    (response_model, usage)
+}
+
 async fn admin_profile_test(
     State(state): State<Arc<AppState>>,
     Json(request): Json<Value>,
 ) -> Response {
+    if request.get("mode").and_then(Value::as_str) == Some("deep") {
+        return admin_profile_deep_test(State(state), Json(request)).await;
+    }
     let Some(file) = request["file"].as_str() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -603,10 +864,19 @@ async fn admin_profile_test(
         profile.model.trim_start_matches("models/")
     );
     let (path, mut input) = match profile.protocol {
-        Protocol::Anthropic => (
-            "/v1/messages",
-            json!({"model":profile.model,"max_tokens":16,"messages":[{"role":"user","content":"Reply OK"}]}),
-        ),
+        Protocol::Anthropic => {
+            let max_tokens = if profile.is_deepseek_anthropic()
+                && profile.effective_deepseek_effort() != Some("none")
+            {
+                4096
+            } else {
+                16
+            };
+            (
+                "/v1/messages",
+                json!({"model":profile.model,"max_tokens":max_tokens,"messages":[{"role":"user","content":"Reply OK"}]}),
+            )
+        }
         Protocol::OpenAi if profile.creation_path == "responses" => (
             "/v1/responses",
             json!({"model":profile.model,"input":"Reply OK","store":false}),
@@ -638,53 +908,92 @@ async fn admin_profile_test(
         )
             .into_response();
     };
+    let probe_timeout = if profile.protocol == Protocol::OpenAi
+        && matches!(profile.effective_openai_effort(), Some("xhigh" | "max"))
+    {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(60)
+    };
     let probe = async {
         let response = forward_native(&profile, &state, req).await;
+        let headers_ms = start.elapsed().as_millis();
         let status = response.status();
         let body = match axum::body::to_bytes(response.into_body(), 1024 * 1024).await {
             Ok(bytes) => bytes,
             Err(err) => {
                 return (
                     status,
+                    headers_ms,
+                    None,
+                    Value::Null,
                     Err(("response", format!("Cannot read probe response: {err}"))),
                 );
             }
         };
+        let (response_model, usage) = extract_probe_metadata(path, &body);
         let outcome = validate_probe_response(path, status, &body);
-        (status, outcome)
+        (status, headers_ms, response_model, usage, outcome)
     };
-    let (status, outcome) = tokio::time::timeout(Duration::from_secs(60), probe)
-        .await
-        .unwrap_or_else(|_| {
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                Err(("timeout", "Profile probe timed out after 60000 ms".into())),
-            )
-        });
+    let (status, headers_ms, response_model, usage, outcome) =
+        tokio::time::timeout(probe_timeout, probe)
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    probe_timeout.as_millis(),
+                    None,
+                    Value::Null,
+                    Err((
+                        "timeout",
+                        format!("Profile probe timed out after {} ms", probe_timeout.as_millis()),
+                    )),
+                )
+            });
+    let total_ms = start.elapsed().as_millis();
     let transport = profile.transport_name();
+    let model_match = classify_model_match(&profile.model, response_model.as_deref());
+    let network = json!({
+        "proxy_mode": if profile.proxy_url.is_some() { "proxy" } else { "direct" },
+        "proxy_url": profile.proxy_url.as_deref().map(redact_url_credentials),
+        "response_headers_ms": headers_ms,
+        "total_ms": total_ms
+    });
     match outcome {
         Ok(preview) => Json(json!({
             "status": "ok",
+            "mode": "basic",
             "file": file,
             "model": profile.model,
+            "response_model": response_model,
+            "model_match": model_match,
+            "effective_reasoning_effort": profile.selected_reasoning_effort(),
             "protocol": profile.protocol.as_str(),
             "transport": transport,
             "probe_endpoint": path,
             "upstream_status": status.as_u16(),
-            "latency_ms": start.elapsed().as_millis(),
+            "latency_ms": total_ms,
+            "network": network,
+            "usage": usage,
             "reply_preview": preview,
             "error": Value::Null
         }))
         .into_response(),
         Err((stage, message)) => Json(json!({
             "status": "error",
+            "mode": "basic",
             "file": file,
             "model": profile.model,
+            "response_model": response_model,
+            "model_match": model_match,
+            "effective_reasoning_effort": profile.selected_reasoning_effort(),
             "protocol": profile.protocol.as_str(),
             "transport": transport,
             "probe_endpoint": path,
             "upstream_status": status.as_u16(),
-            "latency_ms": start.elapsed().as_millis(),
+            "latency_ms": total_ms,
+            "network": network,
+            "usage": usage,
             "error": {
                 "stage": stage,
                 "message": message
@@ -692,4 +1001,62 @@ async fn admin_profile_test(
         }))
         .into_response(),
     }
+}
+
+async fn admin_profile_deep_test(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(file) = request["file"].as_str() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Missing file"})),
+        )
+            .into_response();
+    };
+    if request.get("confirm_billable") != Some(&Value::Bool(true)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "mode": "deep",
+                "error": {
+                    "stage": "request",
+                    "message": "Deep compatibility test sends multiple synthetic upstream API requests and may incur API charges. Re-submit with confirm_billable: true to proceed."
+                }
+            })),
+        )
+            .into_response();
+    }
+    let profile = state
+        .routing
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .profiles
+        .iter()
+        .find(|p| p.file_name == file)
+        .cloned();
+    let Some(profile) = profile else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Unknown native profile"})),
+        )
+            .into_response();
+    };
+    if profile.protocol != Protocol::OpenAi {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "mode": "deep",
+                "error": {
+                    "stage": "protocol",
+                    "message": "Deep OpenAI compatibility test is only supported for OpenAI profiles"
+                }
+            })),
+        )
+            .into_response();
+    }
+    let report = openai_messages::run_deep_compatibility_probe(&profile, &state).await;
+    Json(report).into_response()
 }

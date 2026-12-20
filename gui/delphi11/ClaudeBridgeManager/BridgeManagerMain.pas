@@ -34,6 +34,7 @@ type
     Effort: string;
     EffortChoices: TArray<string>;
     EffortLocked: Boolean;
+    IdentityOverride: Boolean;
     Protocol: string;
     FileName: string;
     Active: Boolean;
@@ -43,10 +44,14 @@ type
     Online: Boolean;
     HasProfile: Boolean;
     Model: string;
+    Effort: string;
     FileName: string;
     Stamp: string;
     SettingsDir: string;
     Detail: string;
+    ActiveIssueCode: string;
+    ActiveIssueRequestedFile: string;
+    ActiveIssueMessage: string;
   end;
 
   TMainForm = class(TForm)
@@ -56,7 +61,11 @@ type
     FRows: TArray<TProfileRow>;
     FEffortBox: TComboBox;
     FEffortLabel: TLabel;
+    FIdentityCheck: TCheckBox;
+    FDeepTestButton: TButton;
+    FDiagButton: TButton;
     FActiveFile: string;
+    FActiveIssueLogged: string;
     FBridgeRoot: string;
     FTopPanel: TPanel;
     FAccentPanel: TPanel;
@@ -85,10 +94,15 @@ type
     FPollTimer: TTimer;
     FClosing: Boolean;
     FBusy: Boolean;
+    FUpdatingControls: Boolean;
     FTestInFlight: Boolean; // 连通性测试在途：只禁用“测试”按钮，不阻塞窗口
+    FDeepTestInFlight: Boolean;
+    FDiagInFlight: Boolean;
     FStatusInFlight: Boolean;
     FProfilesBusy: Boolean;
     FProfilesLoaded: Boolean;
+    FStatusGen: Int64;
+    FProfilesGen: Int64;
     FSettingsStamp: string;
     FWorkerCount: Integer;
     procedure FormShown(Sender: TObject);
@@ -96,6 +110,9 @@ type
     procedure RefreshClick(Sender: TObject);
     procedure SwitchClick(Sender: TObject);
     procedure TestSelectedClick(Sender: TObject);
+    procedure DeepTestClick(Sender: TObject);
+    procedure DiagClick(Sender: TObject);
+    procedure IdentityOverrideClick(Sender: TObject);
     procedure StartClick(Sender: TObject);
     procedure StopClick(Sender: TObject);
     procedure PollTimer(Sender: TObject);
@@ -110,10 +127,14 @@ type
     procedure RefreshStatusAsync(const AQuiet: Boolean);
     procedure StartProfilesRefresh(const AQuiet: Boolean);
     procedure UpdateProfileAsync(const AFileName: string; const AEffort: string = '');
+    procedure UpdateIdentityOverrideAsync(const AFileName: string; const AEnabled: Boolean);
     procedure UpdateEffortControl;
     procedure EffortSelected(Sender: TObject);
     procedure TestProfileAsync(const AFileName: string);
+    procedure DeepTestProfileAsync(const AFileName: string);
+    procedure FetchDiagnosticsAsync;
     procedure StartStopAsync(const AStart: Boolean);
+    function EffortCaption(const AValue: string): string;
     procedure ApplyStatusSnapshot(const ASnapshot: TStatusSnapshot;
       const AQuiet: Boolean);
     procedure FillProfileList(const ARows: TArray<TProfileRow>);
@@ -157,12 +178,13 @@ const
   DEFAULT_BRIDGE_URL = 'http://127.0.0.1:18787';
   STATUS_RESPONSE_TIMEOUT_MS = 4000;
   ACTION_RESPONSE_TIMEOUT_MS = 30000;
-  // 桥接器侧探测有 60 秒总超时，客户端再留 15 秒余量。
-  PROBE_RESPONSE_TIMEOUT_MS = 75000;
+  // 桥接器侧探测对 Astra xhigh/max 放宽至 90 秒，客户端留足余量。
+  PROBE_RESPONSE_TIMEOUT_MS = 105000;
+  DEEP_PROBE_RESPONSE_TIMEOUT_MS = 180000;
   SCRIPT_PROCESS_TIMEOUT_MS = 5 * 60 * 1000;
   LOG_MAX_LINES = 500;
-  EFFORT_VALUES: array[0..4] of string = ('default', 'low', 'medium', 'high', 'xhigh');
-  EFFORT_CAPTIONS: array[0..4] of string = ('模型默认', '低 (low)', '中 (medium)', '高 (high)', '极高 (xhigh)');
+  EFFORT_VALUES: array[0..6] of string = ('default', 'none', 'low', 'medium', 'high', 'xhigh', 'max');
+  EFFORT_CAPTIONS: array[0..6] of string = ('模型默认', '关闭思考 (none)', '低 (low)', '中 (medium)', '高 (high)', '极高 (xhigh)', '最高 (max)');
   DWMWA_WINDOW_CORNER_PREFERENCE = 33;
   DWMWCP_ROUND = 2;
 
@@ -409,15 +431,36 @@ begin
 
   FEffortLabel := TLabel.Create(Self);
   FEffortLabel.Parent := FListPanel;
-  FEffortLabel.SetBounds(16, 53, 138, 20);
+  FEffortLabel.SetBounds(16, 53, 210, 20);
   FEffortLabel.Caption := '推理档位';
   FEffortBox := TComboBox.Create(Self);
   FEffortBox.Parent := FListPanel;
-  FEffortBox.SetBounds(152, 49, 144, 28);
+  FEffortBox.SetBounds(230, 49, 158, 28);
   FEffortBox.Style := csDropDownList;
   FEffortBox.Enabled := False;
   FEffortBox.OnSelect := EffortSelected;
   FEffortLabel.FocusControl := FEffortBox;
+
+  FIdentityCheck := TCheckBox.Create(Self);
+  FIdentityCheck.Parent := FListPanel;
+  FIdentityCheck.SetBounds(400, 53, 148, 22);
+  FIdentityCheck.Caption := '覆盖模型身份声明';
+  FIdentityCheck.Enabled := False;
+  FIdentityCheck.OnClick := IdentityOverrideClick;
+
+  FDeepTestButton := TButton.Create(Self);
+  FDeepTestButton.Parent := FListPanel;
+  FDeepTestButton.SetBounds(724, 47, 112, 30);
+  FDeepTestButton.Caption := '深度兼容测试';
+  FDeepTestButton.Enabled := False;
+  FDeepTestButton.OnClick := DeepTestClick;
+
+  FDiagButton := TButton.Create(Self);
+  FDiagButton.Parent := FListPanel;
+  FDiagButton.SetBounds(624, 47, 92, 30);
+  FDiagButton.Caption := '运行诊断';
+  FDiagButton.Enabled := False;
+  FDiagButton.OnClick := DiagClick;
 
   FProfileList := TListView.Create(Self);
   FProfileList.Parent := FListPanel;
@@ -512,6 +555,13 @@ begin
       FListPanel.ClientWidth - 16 - FTestButton.Width;
     FTestResultLabel.Left :=
       FTestButton.Left - CONTROL_GAP - FTestResultLabel.Width;
+    if Assigned(FDeepTestButton) and Assigned(FDiagButton) then
+    begin
+      FDeepTestButton.Left :=
+        FListPanel.ClientWidth - 16 - FDeepTestButton.Width;
+      FDiagButton.Left :=
+        FDeepTestButton.Left - CONTROL_GAP - FDiagButton.Width;
+    end;
   end;
 
   AdjustProfileColumns;
@@ -900,10 +950,14 @@ begin
 end;
 
 procedure TMainForm.RefreshStatusAsync(const AQuiet: Boolean);
+var
+  LGen: Int64;
 begin
   if FClosing or FStatusInFlight then
     Exit;
   FStatusInFlight := True;
+  Inc(FStatusGen);
+  LGen := FStatusGen;
   Inc(FWorkerCount);
   TThread.CreateAnonymousThread(
     procedure
@@ -911,6 +965,7 @@ begin
       LClient: THTTPClient;
       LJson: TJSONObject;
       LProfile: TJSONObject;
+      LIssue: TJSONObject;
       LSnapshot: TStatusSnapshot;
     begin
       LSnapshot := Default(TStatusSnapshot);
@@ -925,7 +980,15 @@ begin
               LProfile := TJSONObject(LJson.Values['active_profile']);
               LSnapshot.HasProfile := True;
               LSnapshot.Model := JsonText(LProfile, 'model');
+              LSnapshot.Effort := JsonText(LProfile, 'reasoning_effort');
               LSnapshot.FileName := JsonText(LProfile, 'file');
+            end;
+            if LJson.Values['active_profile_issue'] is TJSONObject then
+            begin
+              LIssue := TJSONObject(LJson.Values['active_profile_issue']);
+              LSnapshot.ActiveIssueCode := JsonText(LIssue, 'code');
+              LSnapshot.ActiveIssueRequestedFile := JsonText(LIssue, 'requested_file');
+              LSnapshot.ActiveIssueMessage := JsonText(LIssue, 'message');
             end;
             LSnapshot.Stamp := JsonText(LJson, 'config_stamp');
             if LSnapshot.Stamp = '' then
@@ -950,9 +1013,20 @@ begin
         procedure
         begin
           FStatusInFlight := False;
-          ApplyStatusSnapshot(LSnapshot, AQuiet);
+          if LGen = FStatusGen then
+            ApplyStatusSnapshot(LSnapshot, AQuiet);
         end);
     end).Start;
+end;
+
+function TMainForm.EffortCaption(const AValue: string): string;
+var
+  J: Integer;
+begin
+  Result := AValue;
+  for J := Low(EFFORT_VALUES) to High(EFFORT_VALUES) do
+    if SameText(AValue, EFFORT_VALUES[J]) then
+      Exit(EFFORT_CAPTIONS[J]);
 end;
 
 procedure TMainForm.ApplyStatusSnapshot(
@@ -960,21 +1034,55 @@ procedure TMainForm.ApplyStatusSnapshot(
   const AQuiet: Boolean);
 var
   LStampChanged: Boolean;
+  LModelCaption: string;
+  LWarningText: string;
 begin
   if ASnapshot.Online then
   begin
     if ASnapshot.HasProfile then
     begin
       FActiveFile := ASnapshot.FileName;
-      FCurrentModelLabel.Caption := '当前模型：' + ASnapshot.Model;
+      FActiveIssueLogged := '';
+      LModelCaption := '当前模型：' + ASnapshot.Model;
+      if ASnapshot.Effort <> '' then
+        LModelCaption := LModelCaption + '（' + EffortCaption(ASnapshot.Effort) + '）';
+      FCurrentModelLabel.Caption := LModelCaption;
       if ASnapshot.Detail <> '' then
         SetBridgeState(True, '当前配置：' + ASnapshot.FileName + ' | ' + ASnapshot.Detail)
       else
         SetBridgeState(True, '当前配置：' + ASnapshot.FileName);
     end
+    else if (ASnapshot.ActiveIssueCode <> '') and
+            not SameText(ASnapshot.ActiveIssueCode, 'no_profiles_available') then
+    begin
+      FActiveFile := '';
+      SetBridgeState(
+        True,
+        '警告：原活动配置失效，已禁止自动切换到其他供应商，请手动选择。'
+      );
+      FStatusLabel.Caption := '桥接器：原活动配置失效（未自动切换）';
+      FStatusLabel.Font.Color := $00004C99;
+      FStatusDotLabel.Font.Color := $000078D7;
+      FStatusPanel.Color := $00E6F4FF;
+      if ASnapshot.ActiveIssueRequestedFile <> '' then
+        FCurrentModelLabel.Caption :=
+          '失效配置：' + ASnapshot.ActiveIssueRequestedFile + '（请重新选择）'
+      else
+        FCurrentModelLabel.Caption := '状态文件异常，请手动重新选择模型';
+      FSwitchButton.Enabled := (not FBusy) and (Length(FRows) > 0);
+      LWarningText := ASnapshot.ActiveIssueMessage;
+      if LWarningText = '' then
+        LWarningText := '原活动供应商配置加载失败，桥接器拒绝自动回退，请在列表中手动选择可用配置。';
+      if LWarningText <> FActiveIssueLogged then
+      begin
+        FActiveIssueLogged := LWarningText;
+        AppendLog('警告：' + LWarningText);
+      end;
+    end
     else
     begin
       FActiveFile := '';
+      FActiveIssueLogged := '';
       FCurrentModelLabel.Caption := '当前模型：暂无可用配置';
       SetBridgeState(
         True,
@@ -986,7 +1094,7 @@ begin
       FStatusBar.Panels[1].Text := '配置目录：' + ASnapshot.SettingsDir;
     LStampChanged :=
       (ASnapshot.Stamp <> '') and (ASnapshot.Stamp <> FSettingsStamp);
-    if LStampChanged then
+    if LStampChanged or not FProfilesLoaded then
     begin
       FSettingsStamp := ASnapshot.Stamp;
       StartProfilesRefresh(FProfilesLoaded);
@@ -994,6 +1102,13 @@ begin
   end
   else
   begin
+    // 服务不可用时清空旧缓存列表与活动标记，避免把离线前状态误认为运行中。
+    FActiveFile := '';
+    FProfilesLoaded := False;
+    FSettingsStamp := '';
+    FActiveIssueLogged := '';
+    SetLength(FRows, 0);
+    FProfileList.Items.Clear;
     SetBridgeState(False, ASnapshot.Detail);
     if not AQuiet then
       AppendLog('状态检查失败：' + ASnapshot.Detail);
@@ -1001,10 +1116,14 @@ begin
 end;
 
 procedure TMainForm.StartProfilesRefresh(const AQuiet: Boolean);
+var
+  LGen: Int64;
 begin
   if FClosing or FProfilesBusy then
     Exit;
   FProfilesBusy := True;
+  Inc(FProfilesGen);
+  LGen := FProfilesGen;
   UpdateEffortControl;
   if not AQuiet then
     SetBusy(True);
@@ -1022,15 +1141,23 @@ begin
       LStamp: string;
       LTransport: string;
       LName: string;
+      LReloadError: string;
       LError: string;
       I: Integer;
     begin
       LError := '';
+      LReloadError := '';
       try
         LClient := NewHttpClient(ACTION_RESPONSE_TIMEOUT_MS);
         try
-          LReload := PostJsonWith(LClient, '/admin/reload-profiles', '{}');
-          LReload.Free;
+          // 重载失败时（例如用户编辑了无效 JSON）保留后端现有有效路由，并继续拉取当前生效列表。
+          try
+            LReload := PostJsonWith(LClient, '/admin/reload-profiles', '{}');
+            LReload.Free;
+          except
+            on E: Exception do
+              LReloadError := E.Message;
+          end;
           LJson := GetJsonWith(LClient, '/admin/profiles');
           try
             LArray := LJson.Values['profiles'] as TJSONArray;
@@ -1051,6 +1178,7 @@ begin
               LRow.Route := ProbeTransportName(LTransport);
               LRow.Effort := JsonText(LProfile, 'reasoning_effort');
               LRow.EffortLocked := JsonBool(LProfile, 'reasoning_effort_locked');
+              LRow.IdentityOverride := JsonBool(LProfile, 'identity_override');
               LRow.Protocol := JsonText(LProfile, 'protocol');
               if LProfile.Values['reasoning_effort_choices'] is TJSONArray then
               begin
@@ -1080,6 +1208,12 @@ begin
         procedure
         begin
           FProfilesBusy := False;
+          if LGen <> FProfilesGen then
+          begin
+            if not AQuiet then
+              SetBusy(False);
+            Exit;
+          end;
           UpdateEffortControl;
           if not AQuiet then
             SetBusy(False);
@@ -1094,7 +1228,15 @@ begin
             FillProfileList(LRows);
             FProfilesLoaded := True;
             FSettingsStamp := LStamp;
-            AppendLog(Format('已加载 %d 个模型配置。', [Length(LRows)]));
+            if LReloadError <> '' then
+            begin
+              AppendLog('重载配置校验失败（已保持原有有效路由）：' + LReloadError);
+              if not AQuiet then
+                MessageDlg('重载配置失败，桥接器已保持原有有效路由：' + sLineBreak + LReloadError,
+                  mtWarning, [mbOK], 0);
+            end
+            else
+              AppendLog(Format('已加载 %d 个模型配置。', [Length(LRows)]));
           end;
         end);
     end).Start;
@@ -1157,18 +1299,35 @@ procedure TMainForm.UpdateEffortControl;
 var
   LItem: TListItem;
   LRow: TProfileRow;
+  LHasRow: Boolean;
   I, J, LIndex: Integer;
   LCaption: string;
+  LScopeSuffix: string;
 begin
   LIndex := -1;
+  LHasRow := False;
   LRow := Default(TProfileRow);
   LItem := FProfileList.Selected;
   if (LItem <> nil) and (LItem.Index >= 0) and (LItem.Index < Length(FRows)) then
+  begin
     LRow := FRows[LItem.Index];
+    LHasRow := True;
+  end;
+  if LHasRow then
+  begin
+    if LRow.Active then
+      LScopeSuffix := '（当前活动）'
+    else
+      LScopeSuffix := '（选中项）';
+  end
+  else
+    LScopeSuffix := '';
   if LRow.Protocol = 'gemini' then
-    FEffortLabel.Caption := 'Gemini 推理档位'
+    FEffortLabel.Caption := 'Gemini 推理档位' + LScopeSuffix
   else if LRow.Protocol = 'openai' then
-    FEffortLabel.Caption := 'OpenAI 推理档位'
+    FEffortLabel.Caption := 'OpenAI 推理档位' + LScopeSuffix
+  else if (LRow.Protocol = 'anthropic') and (Length(LRow.EffortChoices) > 0) then
+    FEffortLabel.Caption := 'DeepSeek 推理档位' + LScopeSuffix
   else
     FEffortLabel.Caption := '推理档位';
   if FEffortBox.Items.Count <> Length(LRow.EffortChoices) then FEffortBox.Clear;
@@ -1189,6 +1348,25 @@ begin
     not (FBusy or FProfilesBusy);
   if not FEffortBox.DroppedDown and (FEffortBox.ItemIndex <> LIndex) then
     FEffortBox.ItemIndex := LIndex;
+
+  if Assigned(FIdentityCheck) then
+  begin
+    FUpdatingControls := True;
+    try
+      FIdentityCheck.Checked := LHasRow and LRow.IdentityOverride;
+      FIdentityCheck.Enabled := LHasRow and (FStatusLabel.Tag = 1) and
+        not (FBusy or FProfilesBusy);
+    finally
+      FUpdatingControls := False;
+    end;
+  end;
+  if Assigned(FDeepTestButton) then
+    FDeepTestButton.Enabled := LHasRow and SameText(LRow.Protocol, 'openai') and
+      (FStatusLabel.Tag = 1) and not (FBusy or FDeepTestInFlight);
+  if Assigned(FDiagButton) then
+    FDiagButton.Enabled := (FStatusLabel.Tag = 1) and not (FBusy or FDiagInFlight);
+  if (FStatusLabel.Tag = 1) and not FBusy then
+    FSwitchButton.Enabled := Length(FRows) > 0;
 end;
 
 procedure TMainForm.EffortSelected(Sender: TObject);
@@ -1203,6 +1381,80 @@ begin
   LEffort := FRows[LItem.Index].EffortChoices[FEffortBox.ItemIndex];
   if LEffort <> FRows[LItem.Index].Effort then
     UpdateProfileAsync(FRows[LItem.Index].FileName, LEffort);
+end;
+
+procedure TMainForm.IdentityOverrideClick(Sender: TObject);
+var
+  LItem: TListItem;
+begin
+  if FUpdatingControls then
+    Exit;
+  LItem := FProfileList.Selected;
+  if (LItem = nil) or (LItem.Index < 0) or (LItem.Index >= Length(FRows)) then
+    Exit;
+  UpdateIdentityOverrideAsync(FRows[LItem.Index].FileName, FIdentityCheck.Checked);
+end;
+
+procedure TMainForm.UpdateIdentityOverrideAsync(const AFileName: string;
+  const AEnabled: Boolean);
+begin
+  if FClosing or FBusy then
+    Exit;
+  SetBusy(True);
+  Inc(FWorkerCount);
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      LClient: THTTPClient;
+      LRequest: TJSONObject;
+      LResult: TJSONObject;
+      LError: string;
+    begin
+      LError := '';
+      try
+        LClient := NewHttpClient(ACTION_RESPONSE_TIMEOUT_MS);
+        try
+          LRequest := TJSONObject.Create;
+          try
+            LRequest.AddPair('file', AFileName);
+            LRequest.AddPair('enabled', TJSONBool.Create(AEnabled));
+            LResult := PostJsonWith(
+              LClient,
+              '/admin/profiles/identity-override',
+              LRequest.ToJSON
+            );
+          finally
+            LRequest.Free;
+          end;
+          LResult.Free;
+        finally
+          LClient.Free;
+        end;
+      except
+        on E: Exception do
+          LError := E.Message;
+      end;
+      QueueToMain(
+        procedure
+        begin
+          SetBusy(False);
+          if LError <> '' then
+          begin
+            // 失败时回弹复选框到真实后端状态，不展示虚假成功。
+            UpdateEffortControl;
+            AppendLog('更新身份覆盖开关失败：' + LError);
+            MessageDlg(LError, mtError, [mbOK], 0);
+          end
+          else
+          begin
+            StartProfilesRefresh(True);
+            if AEnabled then
+              AppendLog(AFileName + ' 已开启模型身份声明覆盖（不改动原配置文件），下一次请求生效')
+            else
+              AppendLog(AFileName + ' 已关闭模型身份声明覆盖（不改动原配置文件），下一次请求生效');
+          end;
+        end);
+    end).Start;
 end;
 
 procedure TMainForm.UpdateProfileAsync(const AFileName, AEffort: string);
@@ -1250,6 +1502,8 @@ begin
           SetBusy(False);
           if LError <> '' then
           begin
+            // 失败时把下拉框回弹到真实后端状态，绝不展示虚假成功。
+            UpdateEffortControl;
             AppendLog('更新配置失败：' + LError);
             MessageDlg(LError, mtError, [mbOK], 0);
           end
@@ -1296,6 +1550,40 @@ begin
      (FProfileList.Selected.Index >= Length(FRows)) then
     Exit;
   TestProfileAsync(FRows[FProfileList.Selected.Index].FileName);
+end;
+
+procedure TMainForm.DeepTestClick(Sender: TObject);
+var
+  LRow: TProfileRow;
+begin
+  if not Assigned(FProfileList.Selected) then
+  begin
+    MessageDlg('请先选择一个 OpenAI 模型配置。', mtInformation, [mbOK], 0);
+    Exit;
+  end;
+  if (FProfileList.Selected.Index < 0) or
+     (FProfileList.Selected.Index >= Length(FRows)) then
+    Exit;
+  LRow := FRows[FProfileList.Selected.Index];
+  if not SameText(LRow.Protocol, 'openai') then
+  begin
+    MessageDlg('深度兼容测试仅适用于 OpenAI 配置。', mtInformation, [mbOK], 0);
+    Exit;
+  end;
+  if MessageDlg(
+    '深度兼容测试将向所选 OpenAI 上游发送多条合成无敏感测试请求（JSON、SSE 流式、Token 计数、Structured Outputs、工具调用与多轮续接），可能产生少量 API 费用。' + sLineBreak + sLineBreak +
+    '测试不会修改当前活动配置，也不会污染生产会话推理缓存。是否继续？',
+    mtConfirmation,
+    [mbYes, mbNo],
+    0
+  ) <> mrYes then
+    Exit;
+  DeepTestProfileAsync(LRow.FileName);
+end;
+
+procedure TMainForm.DiagClick(Sender: TObject);
+begin
+  FetchDiagnosticsAsync;
 end;
 
 // 探测失败阶段：探针 API 返回的稳定阶段标识 → 简洁中文标签。
@@ -1440,6 +1728,8 @@ begin
       LLatencyMs: string;
       LTransport: string;
       LUpstreamStatus: string;
+      LResponseModel: string;
+      LModelMatch: string;
       LMessage: string;
       LStage: string;
       LProxyMode: string;
@@ -1453,6 +1743,8 @@ begin
       LError := '';
       LStatus := '';
       LLatencyMs := '';
+      LResponseModel := '';
+      LModelMatch := '';
       LMessage := '';
       LStage := '';
       LProxyMode := '';
@@ -1499,6 +1791,8 @@ begin
               LLatencyMs := JsonText(LJson, 'latency_ms');
               LTransport := JsonText(LJson, 'transport');
               LUpstreamStatus := JsonText(LJson, 'upstream_status');
+              LResponseModel := JsonText(LJson, 'response_model');
+              LModelMatch := JsonText(LJson, 'model_match');
               if LJson.Values['network'] is TJSONObject then
               begin
                 LNetwork := TJSONObject(LJson.Values['network']);
@@ -1576,6 +1870,10 @@ begin
             FTestResultLabel.Caption := '测试通过：' + LLatencyMs + ' ms';
             FTestResultLabel.Font.Color := $00106410;
             LSummary := ProbeSuccessSummary(LTransport, LUpstreamStatus, LMessage);
+            if SameText(LModelMatch, 'unexpected_substitution') and (LResponseModel <> '') then
+              LSummary := LSummary + '；注意：上游返回模型=' + LResponseModel + '（与配置不一致）'
+            else if SameText(LModelMatch, 'snapshot_or_alias') and (LResponseModel <> '') then
+              LSummary := LSummary + '；上游快照=' + LResponseModel;
             if LNetworkSummary <> '' then
               LSummary := LSummary + '；' + LNetworkSummary;
             AppendLog(
@@ -1605,6 +1903,199 @@ begin
                   AFileName, LStageZh, LMessageZh
                 ])
               );
+          end;
+        end);
+    end).Start;
+end;
+
+procedure TMainForm.DeepTestProfileAsync(const AFileName: string);
+begin
+  if FClosing or FBusy or FDeepTestInFlight then
+    Exit;
+  FDeepTestInFlight := True;
+  if Assigned(FDeepTestButton) then
+    FDeepTestButton.Enabled := False;
+  AppendLog('开始深度兼容测试：' + AFileName + '（隔离缓存，不改变当前活动模型）...');
+  Inc(FWorkerCount);
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      LClient: THTTPClient;
+      LRequest: TJSONObject;
+      LJson: TJSONObject;
+      LChecks: TJSONArray;
+      LItem: TJSONObject;
+      LSummaryObj: TJSONObject;
+      LStatus: string;
+      LPassed, LFailed, LSkipped: string;
+      LLines: TArray<string>;
+      LError: string;
+      I: Integer;
+    begin
+      LError := '';
+      LStatus := '';
+      LPassed := '0';
+      LFailed := '0';
+      LSkipped := '0';
+      try
+        LClient := NewHttpClient(DEEP_PROBE_RESPONSE_TIMEOUT_MS);
+        try
+          LRequest := TJSONObject.Create;
+          try
+            LRequest.AddPair('file', AFileName);
+            LRequest.AddPair('confirm_billable', TJSONBool.Create(True));
+            LJson := PostJsonWith(LClient, '/admin/profiles/deep-test', LRequest.ToJSON);
+          finally
+            LRequest.Free;
+          end;
+          try
+            LStatus := JsonText(LJson, 'status');
+            if LJson.Values['summary'] is TJSONObject then
+            begin
+              LSummaryObj := TJSONObject(LJson.Values['summary']);
+              LPassed := JsonText(LSummaryObj, 'passed');
+              LFailed := JsonText(LSummaryObj, 'failed');
+              LSkipped := JsonText(LSummaryObj, 'skipped');
+            end;
+            if LJson.Values['checks'] is TJSONArray then
+            begin
+              LChecks := TJSONArray(LJson.Values['checks']);
+              SetLength(LLines, LChecks.Count);
+              for I := 0 to LChecks.Count - 1 do
+              begin
+                LItem := LChecks.Items[I] as TJSONObject;
+                LLines[I] := Format('  [%s] %s (%s ms)', [
+                  JsonText(LItem, 'status'),
+                  JsonText(LItem, 'check'),
+                  JsonText(LItem, 'latency_ms')
+                ]);
+              end;
+            end;
+          finally
+            LJson.Free;
+          end;
+        finally
+          LClient.Free;
+        end;
+      except
+        on E: Exception do
+          LError := E.Message;
+      end;
+      QueueToMain(
+        procedure
+        var
+          LDetailLine: string;
+        begin
+          FDeepTestInFlight := False;
+          UpdateEffortControl;
+          if LError <> '' then
+            AppendLog('深度兼容测试失败：' + AFileName + ' -- ' + LError)
+          else
+          begin
+            AppendLog(Format(
+              '深度兼容测试完成：%s（结果=%s，通过=%s，失败=%s，跳过=%s）',
+              [AFileName, LStatus, LPassed, LFailed, LSkipped]
+            ));
+            for LDetailLine in LLines do
+              AppendLog(LDetailLine);
+          end;
+        end);
+    end).Start;
+end;
+
+procedure TMainForm.FetchDiagnosticsAsync;
+begin
+  if FClosing or FBusy or FDiagInFlight then
+    Exit;
+  FDiagInFlight := True;
+  if Assigned(FDiagButton) then
+    FDiagButton.Enabled := False;
+  Inc(FWorkerCount);
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      LClient: THTTPClient;
+      LJson: TJSONObject;
+      LSummary: TJSONObject;
+      LRecent: TJSONArray;
+      LLast: TJSONObject;
+      LUsage: TJSONObject;
+      LTiming: TJSONObject;
+      LCont: TJSONObject;
+      LLine1: string;
+      LLine2: string;
+      LError: string;
+    begin
+      LError := '';
+      LLine1 := '';
+      LLine2 := '';
+      try
+        LClient := NewHttpClient(STATUS_RESPONSE_TIMEOUT_MS);
+        try
+          LJson := GetJsonWith(LClient, '/admin/openai/diagnostics');
+          try
+            if LJson.Values['summary'] is TJSONObject then
+            begin
+              LSummary := TJSONObject(LJson.Values['summary']);
+              LLine1 := Format(
+                'OpenAI 诊断汇总：Messages=%s，CountTokens=%s，续接命中=%s/%s（仅计可续接多轮）',
+                [
+                  JsonText(LSummary, 'total_messages_requests'),
+                  JsonText(LSummary, 'total_count_tokens_requests'),
+                  JsonText(LSummary, 'continuation_replayed'),
+                  JsonText(LSummary, 'continuation_eligible_lookups')
+                ]
+              );
+            end;
+            if (LJson.Values['recent'] is TJSONArray) and
+               (TJSONArray(LJson.Values['recent']).Count > 0) then
+            begin
+              LRecent := TJSONArray(LJson.Values['recent']);
+              LLast := LRecent.Items[0] as TJSONObject;
+              LUsage := LLast.Values['usage'] as TJSONObject;
+              LTiming := LLast.Values['timing_ms'] as TJSONObject;
+              LCont := LLast.Values['continuation'] as TJSONObject;
+              LLine2 := Format(
+                '最近请求：模型=%s 档位=%s 策略=%s(回放=%s/返回=%s) input=%s output=%s(含reasoning=%s) cached=%s 耗时=%sms',
+                [
+                  JsonText(LLast, 'configured_model'),
+                  JsonText(LLast, 'effective_effort'),
+                  JsonText(LCont, 'status'),
+                  JsonText(LCont, 'replayed_reasoning_items'),
+                  JsonText(LCont, 'returned_reasoning_items'),
+                  JsonText(LUsage, 'input_tokens'),
+                  JsonText(LUsage, 'output_tokens'),
+                  JsonText(LUsage, 'reasoning_tokens'),
+                  JsonText(LUsage, 'cached_tokens'),
+                  JsonText(LTiming, 'total')
+                ]
+              );
+            end;
+          finally
+            LJson.Free;
+          end;
+        finally
+          LClient.Free;
+        end;
+      except
+        on E: Exception do
+          LError := E.Message;
+      end;
+      QueueToMain(
+        procedure
+        begin
+          FDiagInFlight := False;
+          UpdateEffortControl;
+          if LError <> '' then
+            AppendLog('读取 OpenAI 诊断失败：' + LError)
+          else
+          begin
+            if LLine1 <> '' then
+              AppendLog(LLine1);
+            if LLine2 <> '' then
+              AppendLog(LLine2)
+            else
+              AppendLog('暂无 OpenAI 请求记录。');
           end;
         end);
     end).Start;

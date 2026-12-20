@@ -28,13 +28,18 @@ uses
 type
   TProfileRow = record
     Model: string;
+    RawModel: string;
     BaseUrl: string;
     Proxy: string;
     Route: string;
+    Transport: string;
     Effort: string;
     EffortChoices: TArray<string>;
     EffortLocked: Boolean;
     IdentityOverride: Boolean;
+    IdentityOverrideDefault: Boolean;
+    IdentityOverrideMode: string;
+    IdentityOverrideSource: string;
     Protocol: string;
     FileName: string;
     Active: Boolean;
@@ -52,6 +57,7 @@ type
     ActiveIssueCode: string;
     ActiveIssueRequestedFile: string;
     ActiveIssueMessage: string;
+    FailedProfilesSummary: string;
   end;
 
   TMainForm = class(TForm)
@@ -61,11 +67,13 @@ type
     FRows: TArray<TProfileRow>;
     FEffortBox: TComboBox;
     FEffortLabel: TLabel;
-    FIdentityCheck: TCheckBox;
+    FIdentityLabel: TLabel;
+    FIdentityBox: TComboBox;
     FDeepTestButton: TButton;
     FDiagButton: TButton;
     FActiveFile: string;
     FActiveIssueLogged: string;
+    FFailedProfilesLogged: string;
     FBridgeRoot: string;
     FTopPanel: TPanel;
     FAccentPanel: TPanel;
@@ -112,7 +120,7 @@ type
     procedure TestSelectedClick(Sender: TObject);
     procedure DeepTestClick(Sender: TObject);
     procedure DiagClick(Sender: TObject);
-    procedure IdentityOverrideClick(Sender: TObject);
+    procedure IdentityOverrideSelected(Sender: TObject);
     procedure StartClick(Sender: TObject);
     procedure StopClick(Sender: TObject);
     procedure PollTimer(Sender: TObject);
@@ -127,7 +135,7 @@ type
     procedure RefreshStatusAsync(const AQuiet: Boolean);
     procedure StartProfilesRefresh(const AQuiet: Boolean);
     procedure UpdateProfileAsync(const AFileName: string; const AEffort: string = '');
-    procedure UpdateIdentityOverrideAsync(const AFileName: string; const AEnabled: Boolean);
+    procedure UpdateIdentityOverrideAsync(const AFileName, AMode: string);
     procedure UpdateEffortControl;
     procedure EffortSelected(Sender: TObject);
     procedure TestProfileAsync(const AFileName: string);
@@ -135,6 +143,8 @@ type
     procedure FetchDiagnosticsAsync;
     procedure StartStopAsync(const AStart: Boolean);
     function EffortCaption(const AValue: string): string;
+    function DeepCheckStatusCaption(const AStatus: string): string;
+    function FormatReloadError(const ARawError: string): string;
     procedure ApplyStatusSnapshot(const ASnapshot: TStatusSnapshot;
       const AQuiet: Boolean);
     procedure FillProfileList(const ARows: TArray<TProfileRow>);
@@ -178,9 +188,9 @@ const
   DEFAULT_BRIDGE_URL = 'http://127.0.0.1:18787';
   STATUS_RESPONSE_TIMEOUT_MS = 4000;
   ACTION_RESPONSE_TIMEOUT_MS = 30000;
-  // 桥接器侧探测对 Astra xhigh/max 放宽至 90 秒，客户端留足余量。
+  // 桥接器侧探测对 Astra xhigh/max 放宽至 90 秒，深度测试整体上限 240 秒，客户端留足余量。
   PROBE_RESPONSE_TIMEOUT_MS = 105000;
-  DEEP_PROBE_RESPONSE_TIMEOUT_MS = 180000;
+  DEEP_PROBE_RESPONSE_TIMEOUT_MS = 260000;
   SCRIPT_PROCESS_TIMEOUT_MS = 5 * 60 * 1000;
   LOG_MAX_LINES = 500;
   EFFORT_VALUES: array[0..6] of string = ('default', 'none', 'low', 'medium', 'high', 'xhigh', 'max');
@@ -395,7 +405,7 @@ begin
   FListPanel.BevelOuter := bvNone;
   FListPanel.Color := clWhite;
   FListPanel.ParentBackground := False;
-  FListPanel.Padding.SetBounds(16, 86, 16, 12);
+  FListPanel.Padding.SetBounds(16, 118, 16, 12);
 
   FListTitleLabel := TLabel.Create(Self);
   FListTitleLabel.Parent := FListPanel;
@@ -441,12 +451,17 @@ begin
   FEffortBox.OnSelect := EffortSelected;
   FEffortLabel.FocusControl := FEffortBox;
 
-  FIdentityCheck := TCheckBox.Create(Self);
-  FIdentityCheck.Parent := FListPanel;
-  FIdentityCheck.SetBounds(400, 53, 148, 22);
-  FIdentityCheck.Caption := '覆盖模型身份声明';
-  FIdentityCheck.Enabled := False;
-  FIdentityCheck.OnClick := IdentityOverrideClick;
+  FIdentityLabel := TLabel.Create(Self);
+  FIdentityLabel.Parent := FListPanel;
+  FIdentityLabel.SetBounds(16, 87, 250, 20);
+  FIdentityLabel.Caption := '身份覆盖：-';
+  FIdentityBox := TComboBox.Create(Self);
+  FIdentityBox.Parent := FListPanel;
+  FIdentityBox.SetBounds(272, 83, 204, 28);
+  FIdentityBox.Style := csDropDownList;
+  FIdentityBox.Enabled := False;
+  FIdentityBox.OnSelect := IdentityOverrideSelected;
+  FIdentityLabel.FocusControl := FIdentityBox;
 
   FDeepTestButton := TButton.Create(Self);
   FDeepTestButton.Parent := FListPanel;
@@ -990,6 +1005,22 @@ begin
               LSnapshot.ActiveIssueRequestedFile := JsonText(LIssue, 'requested_file');
               LSnapshot.ActiveIssueMessage := JsonText(LIssue, 'message');
             end;
+            if LJson.Values['failed_profiles'] is TJSONArray then
+            begin
+              var LFailedArr := TJSONArray(LJson.Values['failed_profiles']);
+              var LParts: TArray<string>;
+              SetLength(LParts, LFailedArr.Count);
+              for var FIdx := 0 to LFailedArr.Count - 1 do
+              begin
+                if LFailedArr.Items[FIdx] is TJSONObject then
+                begin
+                  var LFailObj := TJSONObject(LFailedArr.Items[FIdx]);
+                  LParts[FIdx] := JsonText(LFailObj, 'file') + '（' +
+                    JsonText(LFailObj, 'error') + '）';
+                end;
+              end;
+              LSnapshot.FailedProfilesSummary := string.Join('；', LParts);
+            end;
             LSnapshot.Stamp := JsonText(LJson, 'config_stamp');
             if LSnapshot.Stamp = '' then
               LSnapshot.Stamp := JsonText(LJson, 'settings_stamp');
@@ -1027,6 +1058,72 @@ begin
   for J := Low(EFFORT_VALUES) to High(EFFORT_VALUES) do
     if SameText(AValue, EFFORT_VALUES[J]) then
       Exit(EFFORT_CAPTIONS[J]);
+end;
+
+function TMainForm.DeepCheckStatusCaption(const AStatus: string): string;
+begin
+  if SameText(AStatus, 'passed') or SameText(AStatus, 'ok') then Result := '通过'
+  else if SameText(AStatus, 'degraded') then Result := '降级'
+  else if SameText(AStatus, 'failed') or SameText(AStatus, 'error') then Result := '失败'
+  else if SameText(AStatus, 'skipped') then Result := '跳过'
+  else if SameText(AStatus, 'unverified') then Result := '未验证'
+  else Result := AStatus;
+end;
+
+function TMainForm.FormatReloadError(const ARawError: string): string;
+var
+  LPos: Integer;
+  LBody: string;
+  LVal: TJSONValue;
+  LObj: TJSONObject;
+  LFailedFile, LReason, LCurFile, LCurModel, LRemediation, LErrText: string;
+begin
+  Result := ARawError;
+  LPos := Pos('{', ARawError);
+  if LPos <= 0 then
+    Exit;
+  LBody := Copy(ARawError, LPos, MaxInt);
+  LVal := TJSONObject.ParseJSONValue(LBody);
+  if not (LVal is TJSONObject) then
+  begin
+    LVal.Free;
+    Exit;
+  end;
+  LObj := TJSONObject(LVal);
+  try
+    LFailedFile := JsonText(LObj, 'failed_file');
+    LReason := JsonText(LObj, 'reason');
+    LCurFile := JsonText(LObj, 'current_active_profile');
+    LCurModel := JsonText(LObj, 'current_active_model');
+    LRemediation := JsonText(LObj, 'remediation');
+    LErrText := JsonText(LObj, 'error');
+    if (LFailedFile <> '') or (LReason <> '') or (LCurFile <> '') then
+    begin
+      Result := '';
+      if LFailedFile <> '' then
+        Result := Result + '损坏配置文件：' + LFailedFile + sLineBreak;
+      if LReason <> '' then
+        Result := Result + '错误原因：' + LReason + sLineBreak
+      else if LErrText <> '' then
+        Result := Result + '错误原因：' + LErrText + sLineBreak;
+      if LCurFile <> '' then
+      begin
+        if LCurModel <> '' then
+          Result := Result + Format('当前仍生效配置：%s（%s）', [LCurFile, LCurModel]) + sLineBreak
+        else
+          Result := Result + '当前仍生效配置：' + LCurFile + sLineBreak;
+      end
+      else
+        Result := Result + '当前仍生效配置：无活动路由（未自动切换）' + sLineBreak;
+      if LRemediation <> '' then
+        Result := Result + '修复建议：请修复上述 JSON 配置文件或在其中设置 "enabled": false，然后重新点击「刷新配置」。';
+      Result := Trim(Result);
+    end
+    else if LErrText <> '' then
+      Result := LErrText;
+  finally
+    LObj.Free;
+  end;
 end;
 
 procedure TMainForm.ApplyStatusSnapshot(
@@ -1092,6 +1189,14 @@ begin
     end;
     if ASnapshot.SettingsDir <> '' then
       FStatusBar.Panels[1].Text := '配置目录：' + ASnapshot.SettingsDir;
+    if (ASnapshot.FailedProfilesSummary <> '') and
+       (ASnapshot.FailedProfilesSummary <> FFailedProfilesLogged) then
+    begin
+      FFailedProfilesLogged := ASnapshot.FailedProfilesSummary;
+      AppendLog('启动跳过无效配置文件（请修复或设 enabled=false）：' + ASnapshot.FailedProfilesSummary);
+    end
+    else if ASnapshot.FailedProfilesSummary = '' then
+      FFailedProfilesLogged := '';
     LStampChanged :=
       (ASnapshot.Stamp <> '') and (ASnapshot.Stamp <> FSettingsStamp);
     if LStampChanged or not FProfilesLoaded then
@@ -1107,6 +1212,7 @@ begin
     FProfilesLoaded := False;
     FSettingsStamp := '';
     FActiveIssueLogged := '';
+    FFailedProfilesLogged := '';
     SetLength(FRows, 0);
     FProfileList.Items.Clear;
     SetBridgeState(False, ASnapshot.Detail);
@@ -1166,19 +1272,40 @@ begin
             begin
               LProfile := LArray.Items[I] as TJSONObject;
               LRow := Default(TProfileRow);
-              LRow.Model := JsonText(LProfile, 'model');
+              LRow.RawModel := JsonText(LProfile, 'model');
+              LRow.Model := LRow.RawModel;
               LName := JsonText(LProfile, 'name');
-              if (LName <> '') and not SameText(LName, LRow.Model) then
-                LRow.Model := LName + ' (' + LRow.Model + ')';
+              if (LName <> '') and not SameText(LName, LRow.RawModel) then
+                LRow.Model := LName + ' (' + LRow.RawModel + ')';
               LRow.FileName := JsonText(LProfile, 'file');
               LRow.BaseUrl := JsonText(LProfile, 'base_url');
               LRow.Proxy := JsonText(LProfile, 'proxy');
               LRow.Active := JsonBool(LProfile, 'active');
               LTransport := JsonText(LProfile, 'transport');
+              LRow.Transport := LTransport;
               LRow.Route := ProbeTransportName(LTransport);
               LRow.Effort := JsonText(LProfile, 'reasoning_effort');
               LRow.EffortLocked := JsonBool(LProfile, 'reasoning_effort_locked');
               LRow.IdentityOverride := JsonBool(LProfile, 'identity_override');
+              LRow.IdentityOverrideDefault := JsonBool(LProfile, 'identity_override_default');
+              LRow.IdentityOverrideMode := JsonText(LProfile, 'identity_override_mode');
+              LRow.IdentityOverrideSource := JsonText(LProfile, 'identity_override_source');
+              if LRow.IdentityOverrideMode = '' then
+              begin
+                if LRow.IdentityOverride = LRow.IdentityOverrideDefault then
+                  LRow.IdentityOverrideMode := 'inherit'
+                else if LRow.IdentityOverride then
+                  LRow.IdentityOverrideMode := 'force_on'
+                else
+                  LRow.IdentityOverrideMode := 'force_off';
+              end;
+              if LRow.IdentityOverrideSource = '' then
+              begin
+                if SameText(LRow.IdentityOverrideMode, 'inherit') then
+                  LRow.IdentityOverrideSource := 'profile'
+                else
+                  LRow.IdentityOverrideSource := 'runtime_override';
+              end;
               LRow.Protocol := JsonText(LProfile, 'protocol');
               if LProfile.Values['reasoning_effort_choices'] is TJSONArray then
               begin
@@ -1230,9 +1357,10 @@ begin
             FSettingsStamp := LStamp;
             if LReloadError <> '' then
             begin
-              AppendLog('重载配置校验失败（已保持原有有效路由）：' + LReloadError);
+              var LFormatted := FormatReloadError(LReloadError);
+              AppendLog('重载配置校验失败（已保持原有有效路由）：' + sLineBreak + LFormatted);
               if not AQuiet then
-                MessageDlg('重载配置失败，桥接器已保持原有有效路由：' + sLineBreak + LReloadError,
+                MessageDlg('重载配置失败，桥接器已保持原有有效路由：' + sLineBreak + sLineBreak + LFormatted,
                   mtWarning, [mbOK], 0);
             end
             else
@@ -1349,13 +1477,54 @@ begin
   if not FEffortBox.DroppedDown and (FEffortBox.ItemIndex <> LIndex) then
     FEffortBox.ItemIndex := LIndex;
 
-  if Assigned(FIdentityCheck) then
+  if Assigned(FIdentityBox) and Assigned(FIdentityLabel) then
   begin
     FUpdatingControls := True;
     try
-      FIdentityCheck.Checked := LHasRow and LRow.IdentityOverride;
-      FIdentityCheck.Enabled := LHasRow and (FStatusLabel.Tag = 1) and
-        not (FBusy or FProfilesBusy);
+      if LHasRow then
+      begin
+        var LEffectiveText: string;
+        var LSourceText: string;
+        var LInheritCaption: string;
+        var LModeIdx: Integer;
+        if LRow.IdentityOverride then
+          LEffectiveText := '开'
+        else
+          LEffectiveText := '关';
+        if SameText(LRow.IdentityOverrideSource, 'runtime_override') then
+          LSourceText := '运行时覆盖'
+        else
+          LSourceText := '配置文件';
+        FIdentityLabel.Caption := Format('身份覆盖（生效：%s·%s）', [LEffectiveText, LSourceText]);
+        if LRow.IdentityOverrideDefault then
+          LInheritCaption := '继承配置文件（默认开）'
+        else
+          LInheritCaption := '继承配置文件（默认关）';
+        if FIdentityBox.Items.Count <> 3 then
+        begin
+          FIdentityBox.Clear;
+          FIdentityBox.Items.Add(LInheritCaption);
+          FIdentityBox.Items.Add('强制开启');
+          FIdentityBox.Items.Add('强制关闭');
+        end
+        else if FIdentityBox.Items[0] <> LInheritCaption then
+          FIdentityBox.Items[0] := LInheritCaption;
+        if SameText(LRow.IdentityOverrideMode, 'force_on') then
+          LModeIdx := 1
+        else if SameText(LRow.IdentityOverrideMode, 'force_off') then
+          LModeIdx := 2
+        else
+          LModeIdx := 0;
+        if not FIdentityBox.DroppedDown and (FIdentityBox.ItemIndex <> LModeIdx) then
+          FIdentityBox.ItemIndex := LModeIdx;
+        FIdentityBox.Enabled := (FStatusLabel.Tag = 1) and not (FBusy or FProfilesBusy);
+      end
+      else
+      begin
+        FIdentityLabel.Caption := '身份覆盖：-';
+        FIdentityBox.ItemIndex := -1;
+        FIdentityBox.Enabled := False;
+      end;
     finally
       FUpdatingControls := False;
     end;
@@ -1383,20 +1552,28 @@ begin
     UpdateProfileAsync(FRows[LItem.Index].FileName, LEffort);
 end;
 
-procedure TMainForm.IdentityOverrideClick(Sender: TObject);
+procedure TMainForm.IdentityOverrideSelected(Sender: TObject);
 var
   LItem: TListItem;
+  LMode: string;
 begin
   if FUpdatingControls then
     Exit;
   LItem := FProfileList.Selected;
   if (LItem = nil) or (LItem.Index < 0) or (LItem.Index >= Length(FRows)) then
     Exit;
-  UpdateIdentityOverrideAsync(FRows[LItem.Index].FileName, FIdentityCheck.Checked);
+  case FIdentityBox.ItemIndex of
+    0: LMode := 'inherit';
+    1: LMode := 'force_on';
+    2: LMode := 'force_off';
+  else
+    Exit;
+  end;
+  if not SameText(LMode, FRows[LItem.Index].IdentityOverrideMode) then
+    UpdateIdentityOverrideAsync(FRows[LItem.Index].FileName, LMode);
 end;
 
-procedure TMainForm.UpdateIdentityOverrideAsync(const AFileName: string;
-  const AEnabled: Boolean);
+procedure TMainForm.UpdateIdentityOverrideAsync(const AFileName, AMode: string);
 begin
   if FClosing or FBusy then
     Exit;
@@ -1408,25 +1585,46 @@ begin
       LClient: THTTPClient;
       LRequest: TJSONObject;
       LResult: TJSONObject;
+      LEffectiveText: string;
+      LSourceText: string;
       LError: string;
     begin
       LError := '';
+      LEffectiveText := '';
+      LSourceText := '';
       try
         LClient := NewHttpClient(ACTION_RESPONSE_TIMEOUT_MS);
         try
           LRequest := TJSONObject.Create;
           try
             LRequest.AddPair('file', AFileName);
-            LRequest.AddPair('enabled', TJSONBool.Create(AEnabled));
+            LRequest.AddPair('mode', AMode);
+            if SameText(AMode, 'force_on') then
+              LRequest.AddPair('enabled', TJSONBool.Create(True))
+            else if SameText(AMode, 'force_off') then
+              LRequest.AddPair('enabled', TJSONBool.Create(False))
+            else
+              LRequest.AddPair('enabled', TJSONNull.Create);
             LResult := PostJsonWith(
               LClient,
               '/admin/profiles/identity-override',
               LRequest.ToJSON
             );
+            try
+              if JsonBool(LResult, 'identity_override') then
+                LEffectiveText := '开启'
+              else
+                LEffectiveText := '关闭';
+              if SameText(JsonText(LResult, 'identity_override_source'), 'runtime_override') then
+                LSourceText := '运行时覆盖'
+              else
+                LSourceText := '配置文件';
+            finally
+              LResult.Free;
+            end;
           finally
             LRequest.Free;
           end;
-          LResult.Free;
         finally
           LClient.Free;
         end;
@@ -1440,18 +1638,23 @@ begin
           SetBusy(False);
           if LError <> '' then
           begin
-            // 失败时回弹复选框到真实后端状态，不展示虚假成功。
+            // 失败时回弹下拉框到真实后端状态，不展示虚假成功。
             UpdateEffortControl;
-            AppendLog('更新身份覆盖开关失败：' + LError);
+            AppendLog('更新身份覆盖模式失败：' + LError);
             MessageDlg(LError, mtError, [mbOK], 0);
           end
           else
           begin
             StartProfilesRefresh(True);
-            if AEnabled then
-              AppendLog(AFileName + ' 已开启模型身份声明覆盖（不改动原配置文件），下一次请求生效')
+            if SameText(AMode, 'inherit') then
+              AppendLog(Format('%s 已恢复「继承配置文件」（当前生效：%s，来源：%s），下一次请求生效',
+                [AFileName, LEffectiveText, LSourceText]))
+            else if SameText(AMode, 'force_on') then
+              AppendLog(Format('%s 已设为「强制开启」身份覆盖（当前生效：%s，来源：%s，不改动原配置文件），下一次请求生效',
+                [AFileName, LEffectiveText, LSourceText]))
             else
-              AppendLog(AFileName + ' 已关闭模型身份声明覆盖（不改动原配置文件），下一次请求生效');
+              AppendLog(Format('%s 已设为「强制关闭」身份覆盖（当前生效：%s，来源：%s，不改动原配置文件），下一次请求生效',
+                [AFileName, LEffectiveText, LSourceText]));
           end;
         end);
     end).Start;
@@ -1555,7 +1758,18 @@ end;
 procedure TMainForm.DeepTestClick(Sender: TObject);
 var
   LRow: TProfileRow;
+  LBaseEffort: string;
+  LSelectedEffort: string;
+  LCallEstimate: string;
+  LDurationHint: string;
+  LHasLow: Boolean;
+  C: string;
 begin
+  if FDeepTestInFlight then
+  begin
+    MessageDlg('已有深度兼容测试正在运行，请等待当前测试完成。', mtInformation, [mbOK], 0);
+    Exit;
+  end;
   if not Assigned(FProfileList.Selected) then
   begin
     MessageDlg('请先选择一个 OpenAI 模型配置。', mtInformation, [mbOK], 0);
@@ -1570,9 +1784,38 @@ begin
     MessageDlg('深度兼容测试仅适用于 OpenAI 配置。', mtInformation, [mbOK], 0);
     Exit;
   end;
+  LHasLow := False;
+  for C in LRow.EffortChoices do
+    if SameText(C, 'low') then
+    begin
+      LHasLow := True;
+      Break;
+    end;
+  if LHasLow then
+    LBaseEffort := EffortCaption('low')
+  else
+    LBaseEffort := EffortCaption('default');
+  if LRow.Effort <> '' then
+    LSelectedEffort := EffortCaption(LRow.Effort)
+  else
+    LSelectedEffort := EffortCaption('default');
+  if SameText(LRow.Transport, 'openai-responses') then
+    LCallEstimate := '约 7 次上游请求（JSON、SSE、原生 Token 计数、Structured Outputs、工具调用与续接、当前档位校验）'
+  else
+    LCallEstimate := '约 6 次上游请求（JSON、SSE、Structured Outputs、工具调用与续接、当前档位校验；Chat 无原生计数端点）';
+  if SameText(LRow.Effort, 'xhigh') or SameText(LRow.Effort, 'max') then
+    LDurationHint := '约 20 秒 – 4 分钟（受所选高推理档位和上游排队影响，服务端超时上限 240 秒）'
+  else
+    LDurationHint := '约 10 秒 – 2.5 分钟（受上游响应速度影响，服务端超时上限 150 秒）';
   if MessageDlg(
-    '深度兼容测试将向所选 OpenAI 上游发送多条合成无敏感测试请求（JSON、SSE 流式、Token 计数、Structured Outputs、工具调用与多轮续接），可能产生少量 API 费用。' + sLineBreak + sLineBreak +
-    '测试不会修改当前活动配置，也不会污染生产会话推理缓存。是否继续？',
+    '即将执行 OpenAI 深度兼容测试（不会修改活动配置，也不会污染生产续接缓存）：' + sLineBreak + sLineBreak +
+    '• 实际模型：' + LRow.RawModel + '（' + LRow.Route + '）' + sLineBreak +
+    '• 当前选定推理档位：' + LSelectedEffort + sLineBreak +
+    '• 基础检查使用档位：' + LBaseEffort + '（最后一项单独验证当前选定档位）' + sLineBreak +
+    '• 预计调用次数：' + LCallEstimate + sLineBreak +
+    '• 预计耗时范围：' + LDurationHint + sLineBreak +
+    '• 费用提示：本次探测将向所选上游发送真实合成无敏感请求，可能产生 API 费用（具体计费以供应商账单为准）。' + sLineBreak + sLineBreak +
+    '是否继续？',
     mtConfirmation,
     [mbYes, mbNo],
     0
@@ -1925,18 +2168,25 @@ begin
       LJson: TJSONObject;
       LChecks: TJSONArray;
       LItem: TJSONObject;
+      LDetailObj: TJSONObject;
       LSummaryObj: TJSONObject;
       LStatus: string;
-      LPassed, LFailed, LSkipped: string;
+      LBaseEffort, LSelEffort: string;
+      LPassed, LDegraded, LFailed, LSkipped, LUnverified: string;
+      LCheckStatus, LNote: string;
       LLines: TArray<string>;
       LError: string;
       I: Integer;
     begin
       LError := '';
       LStatus := '';
+      LBaseEffort := '';
+      LSelEffort := '';
       LPassed := '0';
+      LDegraded := '0';
       LFailed := '0';
       LSkipped := '0';
+      LUnverified := '0';
       try
         LClient := NewHttpClient(DEEP_PROBE_RESPONSE_TIMEOUT_MS);
         try
@@ -1950,12 +2200,18 @@ begin
           end;
           try
             LStatus := JsonText(LJson, 'status');
+            LBaseEffort := JsonText(LJson, 'base_probe_effort');
+            LSelEffort := JsonText(LJson, 'effective_reasoning_effort');
             if LJson.Values['summary'] is TJSONObject then
             begin
               LSummaryObj := TJSONObject(LJson.Values['summary']);
               LPassed := JsonText(LSummaryObj, 'passed');
+              LDegraded := JsonText(LSummaryObj, 'degraded');
               LFailed := JsonText(LSummaryObj, 'failed');
               LSkipped := JsonText(LSummaryObj, 'skipped');
+              LUnverified := JsonText(LSummaryObj, 'unverified');
+              if LDegraded = '' then LDegraded := '0';
+              if LUnverified = '' then LUnverified := '0';
             end;
             if LJson.Values['checks'] is TJSONArray then
             begin
@@ -1964,10 +2220,26 @@ begin
               for I := 0 to LChecks.Count - 1 do
               begin
                 LItem := LChecks.Items[I] as TJSONObject;
-                LLines[I] := Format('  [%s] %s (%s ms)', [
-                  JsonText(LItem, 'status'),
+                LCheckStatus := JsonText(LItem, 'status');
+                LNote := '';
+                if LItem.Values['detail'] is TJSONObject then
+                begin
+                  LDetailObj := TJSONObject(LItem.Values['detail']);
+                  if JsonText(LDetailObj, 'failure_reason') <> '' then
+                    LNote := ' 原因=' + JsonText(LDetailObj, 'failure_reason')
+                  else if JsonText(LDetailObj, 'fallback_reason') <> '' then
+                    LNote := ' 降级原因=' + JsonText(LDetailObj, 'fallback_reason')
+                  else if JsonText(LDetailObj, 'source') <> '' then
+                    LNote := ' 来源=' + JsonText(LDetailObj, 'source')
+                  else if JsonText(LDetailObj, 'replayed_reasoning_items') <> '' then
+                    LNote := ' 回放reasoning=' + JsonText(LDetailObj, 'replayed_reasoning_items');
+                end;
+                LLines[I] := Format('  [%s/%s] %s (%s ms)%s', [
+                  DeepCheckStatusCaption(LCheckStatus),
+                  LCheckStatus,
                   JsonText(LItem, 'check'),
-                  JsonText(LItem, 'latency_ms')
+                  JsonText(LItem, 'latency_ms'),
+                  LNote
                 ]);
               end;
             end;
@@ -1989,12 +2261,18 @@ begin
           FDeepTestInFlight := False;
           UpdateEffortControl;
           if LError <> '' then
-            AppendLog('深度兼容测试失败：' + AFileName + ' -- ' + LError)
+          begin
+            if Pos('HTTP 409', LError) > 0 then
+              AppendLog('深度兼容测试已跳过：' + AFileName + ' 已有正在运行的深度兼容测试，请等待完成。')
+            else
+              AppendLog('深度兼容测试失败：' + AFileName + ' -- ' + LError);
+          end
           else
           begin
             AppendLog(Format(
-              '深度兼容测试完成：%s（结果=%s，通过=%s，失败=%s，跳过=%s）',
-              [AFileName, LStatus, LPassed, LFailed, LSkipped]
+              '深度兼容测试完成：%s（总状态=%s[%s]，基础档位=%s，验证档位=%s，通过=%s，降级=%s，失败=%s，跳过=%s，未验证=%s）',
+              [AFileName, DeepCheckStatusCaption(LStatus), LStatus, LBaseEffort, LSelEffort,
+               LPassed, LDegraded, LFailed, LSkipped, LUnverified]
             ));
             for LDetailLine in LLines do
               AppendLog(LDetailLine);
@@ -2055,14 +2333,35 @@ begin
               LUsage := LLast.Values['usage'] as TJSONObject;
               LTiming := LLast.Values['timing_ms'] as TJSONObject;
               LCont := LLast.Values['continuation'] as TJSONObject;
+              var LBudgetText := '';
+              if LLast.Values['budget'] is TJSONObject then
+              begin
+                var LBudgetObj := TJSONObject(LLast.Values['budget']);
+                if JsonText(LBudgetObj, 'requested_max_tokens') <> '' then
+                  LBudgetText := Format(' 预算=%s->%s', [
+                    JsonText(LBudgetObj, 'requested_max_tokens'),
+                    JsonText(LBudgetObj, 'effective_max_output_tokens')
+                  ]);
+              end;
+              var LSysInfo := '';
+              if (JsonText(LCont, 'system_update_count') <> '') and
+                 (JsonText(LCont, 'system_update_count') <> '0') then
+                LSysInfo := Format(' sys更新=%s次/%sB', [
+                  JsonText(LCont, 'system_update_count'),
+                  JsonText(LCont, 'system_update_bytes')
+                ]);
+              if JsonBool(LCont, 'long_context_warning') then
+                LSysInfo := LSysInfo + ' [长上下文预警]';
               LLine2 := Format(
-                '最近请求：模型=%s 档位=%s 策略=%s(回放=%s/返回=%s) input=%s output=%s(含reasoning=%s) cached=%s 耗时=%sms',
+                '最近请求：模型=%s 档位=%s 策略=%s(回放=%s/返回=%s)%s%s input=%s output=%s(含reasoning=%s) cached=%s 耗时=%sms',
                 [
                   JsonText(LLast, 'configured_model'),
                   JsonText(LLast, 'effective_effort'),
                   JsonText(LCont, 'status'),
                   JsonText(LCont, 'replayed_reasoning_items'),
                   JsonText(LCont, 'returned_reasoning_items'),
+                  LBudgetText,
+                  LSysInfo,
                   JsonText(LUsage, 'input_tokens'),
                   JsonText(LUsage, 'output_tokens'),
                   JsonText(LUsage, 'reasoning_tokens'),

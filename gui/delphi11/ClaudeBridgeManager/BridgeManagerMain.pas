@@ -144,6 +144,8 @@ type
     procedure StartStopAsync(const AStart: Boolean);
     function EffortCaption(const AValue: string): string;
     function DeepCheckStatusCaption(const AStatus: string): string;
+    function ModelMatchCaption(const AModelMatch, AConfiguredModel,
+      AReportedModel: string): string;
     function FormatReloadError(const ARawError: string): string;
     procedure ApplyStatusSnapshot(const ASnapshot: TStatusSnapshot;
       const AQuiet: Boolean);
@@ -1064,10 +1066,32 @@ function TMainForm.DeepCheckStatusCaption(const AStatus: string): string;
 begin
   if SameText(AStatus, 'passed') or SameText(AStatus, 'ok') then Result := '通过'
   else if SameText(AStatus, 'degraded') then Result := '降级'
+  else if SameText(AStatus, 'timeout') then Result := '超时'
   else if SameText(AStatus, 'failed') or SameText(AStatus, 'error') then Result := '失败'
   else if SameText(AStatus, 'skipped') then Result := '跳过'
   else if SameText(AStatus, 'unverified') then Result := '未验证'
   else Result := AStatus;
+end;
+
+function TMainForm.ModelMatchCaption(const AModelMatch, AConfiguredModel,
+  AReportedModel: string): string;
+var
+  LReported: string;
+begin
+  if AReportedModel <> '' then
+    LReported := AReportedModel
+  else
+    LReported := '未报告';
+  if SameText(AModelMatch, 'unreported') then
+    Result := Format('配置=%s，上游报告=未报告（模型标识未验证）', [AConfiguredModel])
+  else if SameText(AModelMatch, 'unexpected_substitution') then
+    Result := Format('配置=%s，上游报告=%s（模型不匹配）', [AConfiguredModel, LReported])
+  else if SameText(AModelMatch, 'snapshot_or_alias') then
+    Result := Format('配置=%s，上游报告=%s（快照或别名，仅说明返回标识一致）', [AConfiguredModel, LReported])
+  else if SameText(AModelMatch, 'exact') then
+    Result := Format('配置=%s，上游报告=%s（标识一致，仅说明返回标识一致）', [AConfiguredModel, LReported])
+  else
+    Result := Format('配置=%s，上游报告=%s', [AConfiguredModel, LReported]);
 end;
 
 function TMainForm.FormatReloadError(const ARawError: string): string;
@@ -1153,23 +1177,58 @@ begin
             not SameText(ASnapshot.ActiveIssueCode, 'no_profiles_available') then
     begin
       FActiveFile := '';
-      SetBridgeState(
-        True,
-        '警告：原活动配置失效，已禁止自动切换到其他供应商，请手动选择。'
-      );
-      FStatusLabel.Caption := '桥接器：原活动配置失效（未自动切换）';
+      var LStatusTitle: string;
+      var LDetailHint: string;
+      var LModelIssue: string;
+      if SameText(ASnapshot.ActiveIssueCode, 'active_profile_disabled') then
+      begin
+        LStatusTitle := '桥接器：原活动配置已禁用（未自动切换）';
+        LDetailHint := '警告：原活动配置已设为 enabled=false，已禁止自动切换到其他或历史供应商，请启用或手动选择。';
+        LModelIssue := '已禁用配置：' + ASnapshot.ActiveIssueRequestedFile + '（请启用或另选）';
+      end
+      else if SameText(ASnapshot.ActiveIssueCode, 'active_profile_source_conflict') then
+      begin
+        LStatusTitle := '桥接器：配置来源冲突（未自动切换）';
+        LDetailHint := '警告：原活动原生配置与历史配置存在来源冲突，已禁止自动接管，请恢复原生配置或手动选择。';
+        LModelIssue := '来源冲突：' + ASnapshot.ActiveIssueRequestedFile + '（请恢复原生配置或另选）';
+      end
+      else if SameText(ASnapshot.ActiveIssueCode, 'active_profile_load_failed') then
+      begin
+        LStatusTitle := '桥接器：原活动配置损坏（未自动切换）';
+        LDetailHint := '警告：原活动配置文件加载失败，已禁止自动切换到其他或历史供应商，请修复或手动选择。';
+        LModelIssue := '损坏配置：' + ASnapshot.ActiveIssueRequestedFile + '（请修复或另选）';
+      end
+      else if SameText(ASnapshot.ActiveIssueCode, 'active_profile_ambiguous') then
+      begin
+        LStatusTitle := '桥接器：原活动配置同名歧义（未自动切换）';
+        LDetailHint := '警告：原活动配置匹配多个大小写不同的文件，已禁止自动选择，请手动选择。';
+        LModelIssue := '同名歧义：' + ASnapshot.ActiveIssueRequestedFile + '（请手动选择）';
+      end
+      else if SameText(ASnapshot.ActiveIssueCode, 'state_file_corrupted') then
+      begin
+        LStatusTitle := '桥接器：状态文件异常（未自动切换）';
+        LDetailHint := '警告：bridge-state.json 状态异常，已禁止自动回退到其他供应商，请手动选择。';
+        LModelIssue := '状态文件异常，请手动重新选择模型';
+      end
+      else
+      begin
+        LStatusTitle := '桥接器：原活动配置不可路由（未自动切换）';
+        LDetailHint := '警告：原活动配置不存在或已禁用，已禁止自动切换到其他供应商，请手动选择。';
+        if ASnapshot.ActiveIssueRequestedFile <> '' then
+          LModelIssue := '失效配置：' + ASnapshot.ActiveIssueRequestedFile + '（请重新选择）'
+        else
+          LModelIssue := '当前无可用路由，请手动重新选择模型';
+      end;
+      SetBridgeState(True, LDetailHint);
+      FStatusLabel.Caption := LStatusTitle;
       FStatusLabel.Font.Color := $00004C99;
       FStatusDotLabel.Font.Color := $000078D7;
       FStatusPanel.Color := $00E6F4FF;
-      if ASnapshot.ActiveIssueRequestedFile <> '' then
-        FCurrentModelLabel.Caption :=
-          '失效配置：' + ASnapshot.ActiveIssueRequestedFile + '（请重新选择）'
-      else
-        FCurrentModelLabel.Caption := '状态文件异常，请手动重新选择模型';
+      FCurrentModelLabel.Caption := LModelIssue;
       FSwitchButton.Enabled := (not FBusy) and (Length(FRows) > 0);
       LWarningText := ASnapshot.ActiveIssueMessage;
       if LWarningText = '' then
-        LWarningText := '原活动供应商配置加载失败，桥接器拒绝自动回退，请在列表中手动选择可用配置。';
+        LWarningText := LDetailHint;
       if LWarningText <> FActiveIssueLogged then
       begin
         FActiveIssueLogged := LWarningText;
@@ -1971,6 +2030,7 @@ begin
       LLatencyMs: string;
       LTransport: string;
       LUpstreamStatus: string;
+      LConfiguredModel: string;
       LResponseModel: string;
       LModelMatch: string;
       LMessage: string;
@@ -1986,6 +2046,7 @@ begin
       LError := '';
       LStatus := '';
       LLatencyMs := '';
+      LConfiguredModel := '';
       LResponseModel := '';
       LModelMatch := '';
       LMessage := '';
@@ -2034,6 +2095,7 @@ begin
               LLatencyMs := JsonText(LJson, 'latency_ms');
               LTransport := JsonText(LJson, 'transport');
               LUpstreamStatus := JsonText(LJson, 'upstream_status');
+              LConfiguredModel := JsonText(LJson, 'model');
               LResponseModel := JsonText(LJson, 'response_model');
               LModelMatch := JsonText(LJson, 'model_match');
               if LJson.Values['network'] is TJSONObject then
@@ -2113,10 +2175,9 @@ begin
             FTestResultLabel.Caption := '测试通过：' + LLatencyMs + ' ms';
             FTestResultLabel.Font.Color := $00106410;
             LSummary := ProbeSuccessSummary(LTransport, LUpstreamStatus, LMessage);
-            if SameText(LModelMatch, 'unexpected_substitution') and (LResponseModel <> '') then
-              LSummary := LSummary + '；注意：上游返回模型=' + LResponseModel + '（与配置不一致）'
-            else if SameText(LModelMatch, 'snapshot_or_alias') and (LResponseModel <> '') then
-              LSummary := LSummary + '；上游快照=' + LResponseModel;
+            if LModelMatch <> '' then
+              LSummary := LSummary + '；' +
+                ModelMatchCaption(LModelMatch, LConfiguredModel, LResponseModel);
             if LNetworkSummary <> '' then
               LSummary := LSummary + '；' + LNetworkSummary;
             AppendLog(
@@ -2171,8 +2232,9 @@ begin
       LDetailObj: TJSONObject;
       LSummaryObj: TJSONObject;
       LStatus: string;
+      LConfiguredModel, LReportedModel, LModelMatch: string;
       LBaseEffort, LSelEffort: string;
-      LPassed, LDegraded, LFailed, LSkipped, LUnverified: string;
+      LPassed, LDegraded, LFailed, LTimeout, LSkipped, LUnverified: string;
       LCheckStatus, LNote: string;
       LLines: TArray<string>;
       LError: string;
@@ -2180,11 +2242,15 @@ begin
     begin
       LError := '';
       LStatus := '';
+      LConfiguredModel := '';
+      LReportedModel := '';
+      LModelMatch := '';
       LBaseEffort := '';
       LSelEffort := '';
       LPassed := '0';
       LDegraded := '0';
       LFailed := '0';
+      LTimeout := '0';
       LSkipped := '0';
       LUnverified := '0';
       try
@@ -2200,6 +2266,11 @@ begin
           end;
           try
             LStatus := JsonText(LJson, 'status');
+            LConfiguredModel := JsonText(LJson, 'configured_model');
+            if LConfiguredModel = '' then
+              LConfiguredModel := JsonText(LJson, 'model');
+            LReportedModel := JsonText(LJson, 'upstream_reported_model');
+            LModelMatch := JsonText(LJson, 'model_match');
             LBaseEffort := JsonText(LJson, 'base_probe_effort');
             LSelEffort := JsonText(LJson, 'effective_reasoning_effort');
             if LJson.Values['summary'] is TJSONObject then
@@ -2208,9 +2279,11 @@ begin
               LPassed := JsonText(LSummaryObj, 'passed');
               LDegraded := JsonText(LSummaryObj, 'degraded');
               LFailed := JsonText(LSummaryObj, 'failed');
+              LTimeout := JsonText(LSummaryObj, 'timeout');
               LSkipped := JsonText(LSummaryObj, 'skipped');
               LUnverified := JsonText(LSummaryObj, 'unverified');
               if LDegraded = '' then LDegraded := '0';
+              if LTimeout = '' then LTimeout := '0';
               if LUnverified = '' then LUnverified := '0';
             end;
             if LJson.Values['checks'] is TJSONArray then
@@ -2225,14 +2298,26 @@ begin
                 if LItem.Values['detail'] is TJSONObject then
                 begin
                   LDetailObj := TJSONObject(LItem.Values['detail']);
+                  var LChkMatch := JsonText(LDetailObj, 'model_match');
+                  var LChkModel := JsonText(LDetailObj, 'upstream_reported_model');
+                  if LChkModel = '' then
+                    LChkModel := JsonText(LDetailObj, 'response_model');
                   if JsonText(LDetailObj, 'failure_reason') <> '' then
                     LNote := ' 原因=' + JsonText(LDetailObj, 'failure_reason')
                   else if JsonText(LDetailObj, 'fallback_reason') <> '' then
                     LNote := ' 降级原因=' + JsonText(LDetailObj, 'fallback_reason')
+                  else if JsonText(LDetailObj, 'reason') <> '' then
+                    LNote := ' 说明=' + JsonText(LDetailObj, 'reason')
                   else if JsonText(LDetailObj, 'source') <> '' then
                     LNote := ' 来源=' + JsonText(LDetailObj, 'source')
                   else if JsonText(LDetailObj, 'replayed_reasoning_items') <> '' then
                     LNote := ' 回放reasoning=' + JsonText(LDetailObj, 'replayed_reasoning_items');
+                  if SameText(LChkMatch, 'unreported') then
+                    LNote := LNote + ' [上游未报告模型]'
+                  else if SameText(LChkMatch, 'unexpected_substitution') then
+                    LNote := LNote + ' [模型不匹配=' + LChkModel + ']'
+                  else if SameText(LChkMatch, 'snapshot_or_alias') and (LChkModel <> '') then
+                    LNote := LNote + ' [快照=' + LChkModel + ']';
                 end;
                 LLines[I] := Format('  [%s/%s] %s (%s ms)%s', [
                   DeepCheckStatusCaption(LCheckStatus),
@@ -2257,6 +2342,7 @@ begin
         procedure
         var
           LDetailLine: string;
+          LModelSummary: string;
         begin
           FDeepTestInFlight := False;
           UpdateEffortControl;
@@ -2269,10 +2355,16 @@ begin
           end
           else
           begin
+            if LModelMatch <> '' then
+              LModelSummary := '，' +
+                ModelMatchCaption(LModelMatch, LConfiguredModel, LReportedModel)
+            else
+              LModelSummary := '';
             AppendLog(Format(
-              '深度兼容测试完成：%s（总状态=%s[%s]，基础档位=%s，验证档位=%s，通过=%s，降级=%s，失败=%s，跳过=%s，未验证=%s）',
-              [AFileName, DeepCheckStatusCaption(LStatus), LStatus, LBaseEffort, LSelEffort,
-               LPassed, LDegraded, LFailed, LSkipped, LUnverified]
+              '深度兼容测试完成：%s（总状态=%s[%s]%s，基础档位=%s，验证档位=%s，通过=%s，降级=%s，失败=%s，超时=%s，跳过=%s，未验证=%s）',
+              [AFileName, DeepCheckStatusCaption(LStatus), LStatus, LModelSummary,
+               LBaseEffort, LSelEffort,
+               LPassed, LDegraded, LFailed, LTimeout, LSkipped, LUnverified]
             ));
             for LDetailLine in LLines do
               AppendLog(LDetailLine);

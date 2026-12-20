@@ -411,14 +411,11 @@ fn translate_assistant_message_for_chat(
     }
 }
 
-fn map_chat_stop_reason(finish_reason: Option<&str>, has_tool_use: bool, refused: bool) -> &'static str {
+fn chat_terminal_outcome(finish_reason: Option<&str>) -> TerminalOutcome {
     match finish_reason {
-        Some("length") => "max_tokens",
-        Some("content_filter") => "refusal",
-        Some("tool_calls" | "function_call") if has_tool_use => "tool_use",
-        _ if refused => "refusal",
-        _ if has_tool_use => "tool_use",
-        _ => "end_turn",
+        Some("length") => TerminalOutcome::MaxTokens,
+        Some("content_filter") => TerminalOutcome::ContentFilter,
+        _ => TerminalOutcome::Completed,
     }
 }
 
@@ -471,7 +468,11 @@ pub(super) fn translate_chat_response_detailed(
         .and_then(Value::as_object)
         .ok_or_else(|| "Upstream Chat Completions choice is missing 'message'".to_string())?;
     let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
-    let is_truncated = matches!(finish_reason, Some("length" | "content_filter"));
+    let outcome = chat_terminal_outcome(finish_reason);
+    let is_truncated = matches!(
+        outcome,
+        TerminalOutcome::MaxTokens | TerminalOutcome::ContentFilter
+    );
 
     let mut content = Vec::new();
     let mut has_visible_text = false;
@@ -503,19 +504,22 @@ pub(super) fn translate_chat_response_detailed(
         .get("refusal")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
+    let saw_refusal = refusal.is_some();
     if let Some(text) = refusal {
         has_visible_text = true;
         content.push(json!({"type": "text", "text": text}));
     }
 
+    let drop_all_tools = resolve_terminal_decision(outcome, saw_refusal, false).drop_all_tools;
     let mut pending_tools = Vec::new();
     let mut saw_truncated_tool = false;
     let mut total_tool_arg_bytes = 0usize;
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-        if is_truncated {
-            // Strict safety policy (P0-2): on finish_reason=length or content_filter,
-            // discard the entire tool batch even if individual calls appear valid.
-            if !tool_calls.is_empty() {
+        if drop_all_tools {
+            // Strict safety policy (P0-2 & P0-3): on length, content_filter, or
+            // explicit protocol refusal, discard the entire tool batch unconditionally.
+            if is_truncated && !tool_calls.is_empty() {
                 saw_truncated_tool = true;
             }
         } else {
@@ -525,12 +529,29 @@ pub(super) fn translate_chat_response_detailed(
                 ));
             }
             for call in tool_calls {
-                let id = call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
+                let id = match call.get("id") {
+                    None | Some(Value::Null) => {
+                        format!("toolu_{}", Uuid::new_v4().simple())
+                    }
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            format!("toolu_{}", Uuid::new_v4().simple())
+                        } else {
+                            t.to_owned()
+                        }
+                    }
+                    Some(_) => {
+                        return Err(
+                            "Upstream Chat Completions tool_call 'id' must be a string".to_string(),
+                        );
+                    }
+                };
+                if !seen_ids.insert(id.clone()) {
+                    return Err(
+                        "Upstream Chat Completions returned duplicate tool_call id".to_string(),
+                    );
+                }
                 let function = call
                     .get("function")
                     .and_then(Value::as_object)
@@ -538,6 +559,7 @@ pub(super) fn translate_chat_response_detailed(
                 let name = function
                     .get("name")
                     .and_then(Value::as_str)
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "Upstream tool_call is missing 'function.name'".to_string())?;
                 let (raw_args, input) = parse_tool_arguments_value(function.get("arguments"))?;
@@ -552,7 +574,7 @@ pub(super) fn translate_chat_response_detailed(
         }
     }
 
-    let tool_call_count = if is_truncated {
+    let tool_call_count = if drop_all_tools {
         0
     } else {
         let count = pending_tools.len();
@@ -560,13 +582,9 @@ pub(super) fn translate_chat_response_detailed(
         count
     };
 
-    let has_tool_use = tool_call_count > 0;
-    let stop_reason = map_chat_stop_reason(finish_reason, has_tool_use, refusal.is_some());
-    let truncation_reason = match finish_reason {
-        Some("length") => Some("max_output_tokens"),
-        Some("content_filter") => Some("content_filter"),
-        _ => None,
-    };
+    let decision = resolve_terminal_decision(outcome, saw_refusal, tool_call_count > 0);
+    let stop_reason = decision.stop_reason;
+    let truncation_reason = decision.truncation_reason;
 
     let id = upstream
         .get("id")
@@ -577,6 +595,7 @@ pub(super) fn translate_chat_response_detailed(
     let response_model = upstream
         .get("model")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let usage_metrics = OpenAiUsageMetrics::from_chat_usage(upstream.get("usage"));
@@ -728,6 +747,7 @@ impl ChatStreamTranslator {
             if let Some(m) = chunk
                 .get("model")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 self.response_model = Some(m.to_owned());
@@ -834,6 +854,30 @@ impl ChatStreamTranslator {
                                 "Upstream Chat Completions exceeded maximum of {MAX_BUFFERED_TOOL_BLOCKS} buffered tool calls"
                             ));
                         }
+                        let incoming_id = match tc.get("id") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) => {
+                                let t = s.trim();
+                                (!t.is_empty()).then_some(t)
+                            }
+                            Some(_) => {
+                                return Err(
+                                    "Upstream Chat tool_call 'id' must be a string".to_string(),
+                                );
+                            }
+                        };
+                        if let Some(id) = incoming_id {
+                            if self
+                                .tool_blocks
+                                .iter()
+                                .any(|(idx, blk)| *idx != tc_index && blk.id.as_deref() == Some(id))
+                            {
+                                return Err(
+                                    "Upstream Chat Completions returned duplicate tool_call id across different indices"
+                                        .to_string(),
+                                );
+                            }
+                        }
                         let next_order = self.next_tool_order;
                         let entry = self.tool_blocks.entry(tc_index).or_insert_with(|| {
                             self.next_tool_order += 1;
@@ -846,11 +890,7 @@ impl ChatStreamTranslator {
                                 order_seq: next_order,
                             }
                         });
-                        if let Some(id) = tc
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
+                        if let Some(id) = incoming_id {
                             if let Some(existing_id) = entry.id.as_deref() {
                                 if existing_id != id {
                                     return Err(format!(
@@ -864,6 +904,7 @@ impl ChatStreamTranslator {
                         if let Some(name) = tc
                             .pointer("/function/name")
                             .and_then(Value::as_str)
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
                             if let Some(existing_name) = entry.name.as_deref() {
@@ -888,9 +929,7 @@ impl ChatStreamTranslator {
                                     )?;
                                 }
                                 Value::Null => {
-                                    if !entry.args_present {
-                                        entry.args_was_null = true;
-                                    }
+                                    entry.args_was_null = true;
                                 }
                                 _ => {
                                     return Err(
@@ -979,21 +1018,20 @@ impl ChatStreamTranslator {
             )?;
         }
 
+        let outcome = chat_terminal_outcome(self.finish_reason.as_deref());
         let is_truncated = matches!(
-            self.finish_reason.as_deref(),
-            Some("length" | "content_filter")
+            outcome,
+            TerminalOutcome::MaxTokens | TerminalOutcome::ContentFilter
         );
-        self.truncation_reason = match self.finish_reason.as_deref() {
-            Some("length") => Some("max_output_tokens"),
-            Some("content_filter") => Some("content_filter"),
-            _ => None,
-        };
+        let pre_decision = resolve_terminal_decision(outcome, self.saw_refusal, false);
 
-        if is_truncated {
-            // Strict safety policy (P0-2): on length / content_filter, discard all
-            // buffered tool calls unconditionally even if some look complete.
+        if pre_decision.drop_all_tools {
+            // Strict safety policy (P0-2 & P0-3): on length, content_filter, or explicit
+            // protocol refusal, discard all buffered tool calls unconditionally.
             if !self.tool_blocks.is_empty() {
-                self.saw_truncated_tool = true;
+                if is_truncated {
+                    self.saw_truncated_tool = true;
+                }
                 self.tool_blocks.clear();
                 self.total_tool_arg_bytes = 0;
             }
@@ -1005,6 +1043,9 @@ impl ChatStreamTranslator {
                 .map(|(tc_index, block)| (block.order_seq, *tc_index))
                 .collect();
             ordered.sort_by_key(|(seq, _)| *seq);
+
+            let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut resolved_ids: Vec<String> = Vec::with_capacity(ordered.len());
 
             for (_, tc_index) in &ordered {
                 let block = &self.tool_blocks[tc_index];
@@ -1034,17 +1075,27 @@ impl ChatStreamTranslator {
                     self.total_tool_arg_bytes = 0;
                     return Err(err);
                 }
+                let final_id = block
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
+                if !seen_ids.insert(final_id.clone()) {
+                    self.errored = true;
+                    self.tool_blocks.clear();
+                    self.total_tool_arg_bytes = 0;
+                    return Err(
+                        "Upstream Chat Completions returned duplicate tool_call id".to_string(),
+                    );
+                }
+                resolved_ids.push(final_id);
             }
 
             let mut blocks = std::mem::take(&mut self.tool_blocks);
             self.total_tool_arg_bytes = 0;
-            for (_, tc_index) in ordered {
+            for ((_, tc_index), id) in ordered.into_iter().zip(resolved_ids.into_iter()) {
                 let block = blocks.swap_remove(&tc_index).unwrap();
                 let a_idx = self.next_content_index;
                 self.next_content_index += 1;
-                let id = block
-                    .id
-                    .unwrap_or_else(|| format!("toolu_{}", Uuid::new_v4().simple()));
                 let name = block.name.unwrap_or_default();
                 self.pending_emitter
                     .push_tool(a_idx, id, name, block.accumulated_args);
@@ -1052,11 +1103,9 @@ impl ChatStreamTranslator {
             }
         }
 
-        let stop_reason = map_chat_stop_reason(
-            self.finish_reason.as_deref(),
-            self.tool_call_count > 0,
-            self.saw_refusal,
-        );
+        let decision = resolve_terminal_decision(outcome, self.saw_refusal, self.tool_call_count > 0);
+        self.truncation_reason = decision.truncation_reason;
+        let stop_reason = decision.stop_reason;
         self.final_stop_reason = Some(stop_reason.to_owned());
         let delta_ev = Event::default()
             .event("message_delta")

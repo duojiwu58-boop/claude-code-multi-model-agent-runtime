@@ -583,6 +583,51 @@ impl ResponsesReplay {
         }) {
             return "unencrypted";
         }
+        // Guarantee strict 1-to-1 consistency between cached upstream output function_calls
+        // and the tool_use blocks actually emitted to the client. Dropped tools (e.g. mixed
+        // refusal) or missing upstream call_ids MUST NOT enter continuation state.
+        let output_tools: Vec<(Option<&str>, Option<&str>)> = output
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+            .map(|item| {
+                let call_id = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                (call_id, name)
+            })
+            .collect();
+        let emitted_tools: Vec<(Option<&str>, Option<&str>)> = message["content"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    .map(|b| {
+                        (
+                            b.get("id").and_then(Value::as_str),
+                            b.get("name").and_then(Value::as_str),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if output_tools.len() != emitted_tools.len()
+            || output_tools
+                .iter()
+                .zip(emitted_tools.iter())
+                .any(|((o_id, o_name), (e_id, e_name))| {
+                    o_id.is_none() || o_id != e_id || o_name != e_name
+                })
+        {
+            return "unreplayable";
+        }
         let mut visible = self.visible.clone();
         if translate_assistant_message_for_responses(&message["content"], &mut visible).is_err() {
             return "unreplayable";
@@ -633,7 +678,13 @@ impl ResponsesReplay {
         outcome
     }
 
-    fn observe_stream(&mut self, event: &Value, event_type: &str, model: &str) -> Option<&'static str> {
+    fn observe_stream(
+        &mut self,
+        event: &Value,
+        event_type: &str,
+        model: &str,
+        emitted_tools: &[(String, String)],
+    ) -> Option<&'static str> {
         if self.stream_overflow {
             if event_type == "response.completed" {
                 return Some("oversized");
@@ -678,6 +729,23 @@ impl ResponsesReplay {
             }
             response["status"] = json!("completed");
             if let Ok(message) = translate_responses_response(model, &response) {
+                let translated_tools: Vec<(String, String)> = message["content"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                            .map(|b| {
+                                (
+                                    b.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                                    b.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if translated_tools != emitted_tools {
+                    return Some("unreplayable");
+                }
                 return Some(self.remember(&response, &message));
             }
             return Some("unreplayable");

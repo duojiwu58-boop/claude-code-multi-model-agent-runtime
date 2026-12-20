@@ -4,6 +4,7 @@ const MAX_UPSTREAM_SSE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAMED_TOOL_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_TOOL_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUFFERED_TOOL_BLOCKS: usize = 256;
+const MAX_TRACKED_SEQUENCE_NUMBERS: usize = 65_536;
 const TOOL_ARGS_SSE_CHUNK_TARGET_BYTES: usize = 16 * 1024;
 const SSE_PING_INTERVAL: Duration = Duration::from_secs(15);
 const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(20);
@@ -71,6 +72,116 @@ pub(super) enum ToolChoiceSpec {
     Required,
     NoneChoice,
     Function(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TerminalOutcome {
+    Completed,
+    MaxTokens,
+    ContentFilter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TerminalDecision {
+    pub(super) stop_reason: &'static str,
+    pub(super) truncation_reason: Option<&'static str>,
+    pub(super) drop_all_tools: bool,
+}
+
+/// Unified deterministic terminal decision shared across Responses JSON,
+/// Responses SSE, Chat JSON, and Chat SSE.
+///
+/// Priority:
+/// 1. `ContentFilter` -> `stop_reason = "refusal"`, `truncation_reason = Some("content_filter")`, drop all tools.
+/// 2. `saw_refusal` (explicit protocol refusal) -> `stop_reason = "refusal"`, drop all tools
+///    (if `MaxTokens` also occurred, preserve `truncation_reason = Some("max_output_tokens")`).
+/// 3. `MaxTokens` -> `stop_reason = "max_tokens"`, `truncation_reason = Some("max_output_tokens")`, drop all tools.
+/// 4. `has_tool_use` -> `stop_reason = "tool_use"`, `truncation_reason = None`.
+/// 5. Otherwise -> `stop_reason = "end_turn"`, `truncation_reason = None`.
+pub(super) fn resolve_terminal_decision(
+    outcome: TerminalOutcome,
+    saw_refusal: bool,
+    has_tool_use: bool,
+) -> TerminalDecision {
+    match outcome {
+        TerminalOutcome::ContentFilter => TerminalDecision {
+            stop_reason: "refusal",
+            truncation_reason: Some("content_filter"),
+            drop_all_tools: true,
+        },
+        TerminalOutcome::MaxTokens if saw_refusal => TerminalDecision {
+            stop_reason: "refusal",
+            truncation_reason: Some("max_output_tokens"),
+            drop_all_tools: true,
+        },
+        TerminalOutcome::MaxTokens => TerminalDecision {
+            stop_reason: "max_tokens",
+            truncation_reason: Some("max_output_tokens"),
+            drop_all_tools: true,
+        },
+        TerminalOutcome::Completed if saw_refusal => TerminalDecision {
+            stop_reason: "refusal",
+            truncation_reason: None,
+            drop_all_tools: true,
+        },
+        TerminalOutcome::Completed if has_tool_use => TerminalDecision {
+            stop_reason: "tool_use",
+            truncation_reason: None,
+            drop_all_tools: false,
+        },
+        TerminalOutcome::Completed => TerminalDecision {
+            stop_reason: "end_turn",
+            truncation_reason: None,
+            drop_all_tools: false,
+        },
+    }
+}
+
+/// Canonical, key-order-independent SHA-256 digest of a JSON value for safe
+/// SSE `sequence_number` duplicate vs conflict detection.
+pub(super) fn canonical_json_sha256(value: &Value) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    fn feed(value: &Value, hasher: &mut Sha256) {
+        match value {
+            Value::Null => hasher.update(b"N"),
+            Value::Bool(true) => hasher.update(b"T"),
+            Value::Bool(false) => hasher.update(b"F"),
+            Value::Number(n) => {
+                hasher.update(b"#");
+                let s = n.to_string();
+                hasher.update((s.len() as u64).to_le_bytes());
+                hasher.update(s.as_bytes());
+            }
+            Value::String(s) => {
+                hasher.update(b"S");
+                hasher.update((s.len() as u64).to_le_bytes());
+                hasher.update(s.as_bytes());
+            }
+            Value::Array(items) => {
+                hasher.update(b"A");
+                hasher.update((items.len() as u64).to_le_bytes());
+                for item in items {
+                    feed(item, hasher);
+                }
+            }
+            Value::Object(map) => {
+                hasher.update(b"O");
+                hasher.update((map.len() as u64).to_le_bytes());
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                for key in keys {
+                    hasher.update((key.len() as u64).to_le_bytes());
+                    hasher.update(key.as_bytes());
+                    feed(&map[key], hasher);
+                }
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    feed(value, &mut hasher);
+    hasher.finalize().into()
 }
 
 pub(super) fn anthropic_error(status: StatusCode, error_type: &str, message: &str) -> Response {

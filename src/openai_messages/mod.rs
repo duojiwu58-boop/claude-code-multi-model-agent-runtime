@@ -23,6 +23,8 @@ mod audit_tests;
 mod astra_tests;
 #[cfg(test)]
 mod phase2_tests;
+#[cfg(test)]
+mod phase3_tests;
 
 fn apply_provider_credential(
     builder: reqwest::RequestBuilder,
